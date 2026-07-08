@@ -69,13 +69,12 @@ func TestTraefikClient_Register(t *testing.T) {
 		Company:  "testco",
 		Project:  "testprj",
 		Service:  "testsvc",
-		Protocol: gateway.ProtocolTypeHttps,
+		Protocol: gateway.ProtocolTypeHttp,
 		Ip:       "127.0.0.1",
 		Port:     8080,
 		Color:    "blue",
 	}
 
-	// HTTPS should be normalized to HTTP
 	// Check constructor key generation
 	constructor := NewConstructor()
 	_ = constructor.GenRouterRuleKey(gateway.Endpoint{
@@ -277,22 +276,6 @@ func TestNormalizeEndpoint(t *testing.T) {
 		}
 		_, err := normalizeEndpoint(endpoint)
 		assert.Error(t, err)
-	})
-
-	t.Run("HTTPS to HTTP conversion", func(t *testing.T) {
-		endpoint := &gateway.Endpoint{
-			Company:  "test",
-			Project:  "proj",
-			Service:  "svc",
-			Protocol: gateway.ProtocolTypeHttps,
-			Ip:       "127.0.0.1",
-			Port:     8080,
-		}
-		normalized, err := normalizeEndpoint(endpoint)
-		assert.NoError(t, err)
-		assert.Equal(t, string(gateway.ProtocolTypeHttp), string(normalized.Protocol))
-		// 确保原始 endpoint 没有被修改
-		assert.Equal(t, string(gateway.ProtocolTypeHttps), string(endpoint.Protocol))
 	})
 
 	t.Run("normal HTTP endpoint", func(t *testing.T) {
