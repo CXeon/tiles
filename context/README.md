@@ -4,7 +4,7 @@
 
 ## 特性
 
-- **链路字段封装**：携带 `TraceID`、`Env`、`Cluster`、`UserID`、`Color` 等标准链路字段
+- **链路字段封装**：携带 `Env`、`Cluster`、`UserID`、`Color` 等标准链路字段
 - **HTTP Header 提取**：支持从 HTTP Header 自动提取字段，供网关/中间件使用
 - **扩展字段支持**：通过 `Extra` 存储任意业务自定义字段
 - **标准接口兼容**：嵌套 `context.Context`，可直接传入所有标准库及第三方函数
@@ -30,11 +30,13 @@ func TileContextMiddleware() gin.HandlerFunc {
 ### 在 Handler 中读取字段
 
 ```go
+import "github.com/CXeon/tiles/telemetry"
+
 func GetUserHandler(c *gin.Context) {
     appCtx := tilecontext.From(c.Request.Context())
 
     log.Info("request received", logger.Fields{
-        "trace_id": appCtx.TraceID(),
+        "trace_id": telemetry.TraceID(c.Request.Context()), // 从 OTel span context 提取
         "user_id":  appCtx.UserID(),
         "env":      appCtx.Env(),
     })
@@ -70,7 +72,7 @@ requestID := appCtx.Extra("request_id") // any 类型
 type AppContext struct {
     context.Context          // 嵌套标准 context
     // 内部封装以下字段：
-    // TraceID, Env, Cluster, UserID, Color string
+    // Env, Cluster, UserID, Color string
     // Extra map[string]any
 }
 ```
@@ -87,7 +89,6 @@ type AppContext struct {
 
 | 常量 | Header 名称 | 说明 |
 |------|------------|------|
-| `HeaderTraceID` | `X-Trace-Id` | 链路追踪 ID |
 | `HeaderEnv` | `X-Env` | 环境标识（dev / test / prod） |
 | `HeaderCluster` | `X-Cluster` | 集群标识 |
 | `HeaderUserID` | `X-User-Id` | 当前用户 ID |
@@ -97,13 +98,14 @@ type AppContext struct {
 
 | 方法 | 返回类型 | 说明 |
 |------|---------|------|
-| `TraceID()` | `string` | 链路追踪 ID |
 | `Env()` | `string` | 环境标识 |
 | `Cluster()` | `string` | 集群标识 |
 | `UserID()` | `string` | 当前用户 ID |
 | `Color()` | `string` | 染色标识 |
 | `Extra(key)` | `any` | 读取扩展字段 |
 | `SetExtra(key, value)` | - | 写入扩展字段 |
+
+> trace id 不再由 AppContext 携带，改由 `telemetry.TraceID(ctx)` 从 OTel span context 提取。
 
 ## 运行测试
 

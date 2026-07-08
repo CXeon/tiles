@@ -10,8 +10,7 @@ import (
 type contextKey int
 
 const (
-	keyTraceID contextKey = iota
-	keyEnv
+	keyEnv contextKey = iota
 	keyCluster
 	keyUserID
 	keyColor
@@ -19,7 +18,6 @@ const (
 
 // HTTP Header 名称，供网关和客户端参考
 const (
-	HeaderTraceID = "X-Trace-Id"
 	HeaderEnv     = "X-Env"
 	HeaderCluster = "X-Cluster"
 	HeaderUserID  = "X-User-Id"
@@ -32,7 +30,6 @@ type AppContext struct {
 }
 
 type entity struct {
-	TraceID string         `json:"trace_id"`
 	Env     string         `json:"env"`
 	Cluster string         `json:"cluster"`
 	UserID  string         `json:"user_id"`
@@ -42,12 +39,12 @@ type entity struct {
 
 // NewFromHTTPHeaders 从 HTTP Header 中提取 tiles 字段，构造 AppContext。
 // 供中间件使用：appCtx := tilecontext.NewFromHTTPHeaders(c.Request.Context(), c.Request.Header)
+// trace id 不再从 header 读取，改由 telemetry.TraceID(ctx) 从 OTel span context 提取。
 func NewFromHTTPHeaders(ctx context.Context, headers http.Header) *AppContext {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ent := &entity{
-		TraceID: headers.Get(HeaderTraceID),
 		Env:     headers.Get(HeaderEnv),
 		Cluster: headers.Get(HeaderCluster),
 		UserID:  headers.Get(HeaderUserID),
@@ -67,7 +64,6 @@ func NewAppContext(ctx context.Context) *AppContext {
 	ent := &entity{Extra: make(map[string]any)}
 
 	if aCtx, ok := ctx.(*AppContext); ok {
-		ent.TraceID = aCtx.ent.TraceID
 		ent.Env = aCtx.ent.Env
 		ent.Cluster = aCtx.ent.Cluster
 		ent.UserID = aCtx.ent.UserID
@@ -92,8 +88,6 @@ func From(ctx context.Context) *AppContext {
 // Value 优先从 ent 返回已知字段，其余委托给底层 context。
 func (appCtx *AppContext) Value(key any) any {
 	switch key {
-	case keyTraceID:
-		return appCtx.ent.TraceID
 	case keyEnv:
 		return appCtx.ent.Env
 	case keyCluster:
@@ -105,10 +99,6 @@ func (appCtx *AppContext) Value(key any) any {
 	default:
 		return appCtx.Context.Value(key)
 	}
-}
-
-func (appCtx *AppContext) TraceID() string {
-	return appCtx.ent.TraceID
 }
 
 func (appCtx *AppContext) Env() string {
