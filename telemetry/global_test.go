@@ -10,6 +10,7 @@ import (
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
 type fakeClient struct {
@@ -30,7 +31,7 @@ func (f *fakeClient) Shutdown(context.Context) error {
 
 func newFake() *fakeClient {
 	return &fakeClient{
-		tp:   trace.NewNoopTracerProvider(),
+		tp:   tracenoop.NewTracerProvider(),
 		mp:   metricnoop.NewMeterProvider(),
 		prop: propagation.NewCompositeTextMapPropagator(),
 	}
@@ -79,7 +80,7 @@ func resetGlobal(t *testing.T) {
 	globalMu.Lock()
 	globalClient = nil
 	globalMu.Unlock()
-	otel.SetTracerProvider(trace.NewNoopTracerProvider())
+	otel.SetTracerProvider(tracenoop.NewTracerProvider())
 	otel.SetMeterProvider(metricnoop.NewMeterProvider())
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())
 }

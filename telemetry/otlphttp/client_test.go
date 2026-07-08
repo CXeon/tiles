@@ -34,11 +34,18 @@ func TestNew_SendsTracesToCollector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer c.Shutdown(context.Background())
 
-	prev := otel.GetTracerProvider()
+	prevTP := otel.GetTracerProvider()
+	prevMP := otel.GetMeterProvider()
+	prevProp := otel.GetTextMapPropagator()
 	telemetry.Use(c)
-	defer func() { otel.SetTracerProvider(prev) }()
+	defer func() {
+		// 清理 telemetry.globalClient 与 OTel global，避免泄漏到后续测试
+		_ = telemetry.Shutdown(context.Background())
+		otel.SetTracerProvider(prevTP)
+		otel.SetMeterProvider(prevMP)
+		otel.SetTextMapPropagator(prevProp)
+	}()
 
 	tracer := otel.Tracer("test")
 	_, span := tracer.Start(context.Background(), "hi")

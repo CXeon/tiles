@@ -14,7 +14,7 @@ type Config struct {
 	Environment     string
 	Endpoint        string        // host:port，如 "127.0.0.1:4318"
 	Insecure        bool          // true 用 http，false 用 https
-	SampleRatio     float64       // 0~1，AlwaysSample 用 -1，默认 1.0
+	SampleRatio     float64       // 0 表示未设置（按默认 1.0 全采样）；0~1 比例采样；-1 表示 AlwaysSample
 	MetricInterval  time.Duration // metrics 上报间隔，默认 60s
 	Timeout         time.Duration // exporter 超时，默认 10s
 }
@@ -41,6 +41,8 @@ func (cfg Config) validate() (Config, error) {
 	if cfg.ServiceName == "" {
 		return cfg, errors.New("ServiceName is required")
 	}
+	// SampleRatio == 0 视为"未设置"，归一化为默认 1.0（全采样）。
+	// 因此无法通过 0 表达"关闭采样"；如需关闭，请改用 telemetry.Use(noop.New())。
 	if cfg.SampleRatio == 0 {
 		cfg.SampleRatio = 1.0
 	}
