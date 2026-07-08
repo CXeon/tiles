@@ -73,6 +73,12 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 		return nil, err
 	}
 
+	for _, p := range o.gormPlugins {
+		if err = db.Use(p); err != nil {
+			return nil, fmt.Errorf("register gorm plugin %s: %w", p.Name(), err)
+		}
+	}
+
 	return &Client{db: db}, nil
 }
 

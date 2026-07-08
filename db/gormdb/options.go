@@ -3,6 +3,7 @@ package gormdb
 import (
 	"time"
 
+	gormlib "gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
 
@@ -23,6 +24,9 @@ type options struct {
 
 	// GORM 日志
 	gormLogger gormlogger.Interface
+
+	// GORM 插件
+	gormPlugins []gormlib.Plugin
 
 	// MySQL 专属选项
 	mysqlDefaultStringSize         uint
@@ -110,6 +114,14 @@ func WithConnMaxIdleTime(d time.Duration) Option {
 func WithGormLogger(l gormlogger.Interface) Option {
 	return func(o *options) {
 		o.gormLogger = l
+	}
+}
+
+// WithGormPlugins 在 Open 之后通过 db.Use 注册 GORM 插件（如 OTel tracing 插件）。
+// 任一插件注册失败，New 返回该错误。
+func WithGormPlugins(plugins ...gormlib.Plugin) Option {
+	return func(o *options) {
+		o.gormPlugins = append(o.gormPlugins, plugins...)
 	}
 }
 

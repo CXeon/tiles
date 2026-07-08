@@ -148,6 +148,21 @@ client, err := gormdb.New(cfg,
 )
 ```
 
+## OpenTelemetry tracing
+
+通过 `WithGormPlugins` 注册 GORM OTel tracing 插件，自动为 SQL 操作创建 span：
+
+```go
+import otelpg "gorm.io/plugin/opentelemetry/tracing"
+
+c, err := gormdb.New(cfg, gormdb.WithGormPlugins(
+    otelpg.NewPlugin(otelpg.WithoutQueryVariables()),
+))
+```
+
+需先 `telemetry.Use(...)` 注册 OTel global 才能生效。
+
+
 ## Client 方法
 
 | 方法 | 说明 |
