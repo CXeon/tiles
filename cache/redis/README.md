@@ -236,3 +236,15 @@ REDIS_TEST_ADDR=localhost:6379 go test github.com/CXeon/tiles/cache/redis/... -v
 - [Memory 实现](../memory/README.md)
 - [go-redis 官方文档](https://github.com/redis/go-redis)
 - [Redis 命令参考](https://redis.io/commands)
+
+## OpenTelemetry
+
+通过 `NewWithOptions` + `WithOpenTelemetry` 启用 redisotel 的 tracing + metrics 埋点：
+
+```go
+import "github.com/CXeon/tiles/cache/redis"
+
+c, err := redis.NewWithOptions(redis.Config{Addr: ":6379"}, redis.WithOpenTelemetry())
+```
+
+需先 `telemetry.Use(...)` 注册 OTel global 才能生效。

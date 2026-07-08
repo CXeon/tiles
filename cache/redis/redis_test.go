@@ -288,3 +288,23 @@ func TestRedisCache_Scan(t *testing.T) {
 	}
 	assert.ElementsMatch(t, keys, found)
 }
+
+func TestNewWithOptions_WithOpenTelemetry_NoError(t *testing.T) {
+	// 不连真实 Redis；仅验证构造（redisotel 挂载不触发连接）
+	c, err := NewWithOptions(Config{Addr: "127.0.0.1:0"}, WithOpenTelemetry())
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	defer c.Close()
+	if c.Client() == nil {
+		t.Fatal("client is nil")
+	}
+}
+
+func TestNewWithOptions_Default_NoError(t *testing.T) {
+	c, err := NewWithOptions(Config{Addr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+	defer c.Close()
+}

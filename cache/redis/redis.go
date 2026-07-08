@@ -9,6 +9,7 @@ import (
 
 	"github.com/CXeon/tiles/cache"
 	goredis "github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/extra/redisotel/v9"
 )
 
 // Pipeliner is an alias for go-redis Pipeliner.
@@ -65,6 +66,22 @@ type redisCache struct {
 // New creates a Redis cache client. The connection is lazy; use Client().Ping
 // or any cache operation to verify connectivity.
 func New(cfg Config) RedisCache {
+	c, err := NewWithOptions(cfg)
+	if err != nil {
+		// 兼容旧签名：返回一个持有未初始化 client 的实例，操作时显式报错。
+		// 调用方应迁移到 NewWithOptions 以拿到 error。
+		return &redisCache{client: nil}
+	}
+	return c
+}
+
+// NewWithOptions 构造 Redis 缓存客户端，支持可选配置（如 WithOpenTelemetry）。
+func NewWithOptions(cfg Config, opts ...Option) (RedisCache, error) {
+	o := defaultOptions()
+	for _, opt := range opts {
+		opt(o)
+	}
+
 	rdb := goredis.NewClient(&goredis.Options{
 		Addr:         cfg.Addr,
 		Password:     cfg.Password,
@@ -75,7 +92,25 @@ func New(cfg Config) RedisCache {
 		ReadTimeout:  cfg.ReadTimeout,
 		WriteTimeout: cfg.WriteTimeout,
 	})
-	return &redisCache{client: rdb}
+
+	if o.instrumentOTel {
+		if err := instrumentOTel(rdb); err != nil {
+			_ = rdb.Close()
+			return nil, err
+		}
+	}
+	return &redisCache{client: rdb}, nil
+}
+
+// instrumentOTel 给 go-redis client 挂上 redisotel tracing + metrics。
+func instrumentOTel(rdb *goredis.Client) error {
+	if err := redisotel.InstrumentTracing(rdb); err != nil {
+		return fmt.Errorf("redisotel tracing: %w", err)
+	}
+	if err := redisotel.InstrumentMetrics(rdb); err != nil {
+		return fmt.Errorf("redisotel metrics: %w", err)
+	}
+	return nil
 }
 
 // wrapErr normalises common Redis errors to cache sentinel errors.
