@@ -9,6 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -77,13 +82,12 @@ func newSuccessServer(t *testing.T, data any, assertFn func(r *http.Request)) *h
 }
 
 // newBizErrServer 返回模拟业务错误（HTTP 200, Code != 0）的测试服务器
-func newBizErrServer(t *testing.T, code uint, message, traceID string) *httptest.Server {
+func newBizErrServer(t *testing.T, code uint, message string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]any{
-			"code":     code,
-			"message":  message,
-			"trace_id": traceID,
+			"code":    code,
+			"message": message,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -193,7 +197,7 @@ func TestInvoke_HTTPError_500(t *testing.T) {
 }
 
 func TestInvoke_ResponseError(t *testing.T) {
-	srv := newBizErrServer(t, 1001, "resource not found", "trace-xyz")
+	srv := newBizErrServer(t, 1001, "resource not found")
 
 	c, err := httprpc.New(httprpc.Config{BaseURL: srv.URL}, nil)
 	require.NoError(t, err)
@@ -206,69 +210,6 @@ func TestInvoke_ResponseError(t *testing.T) {
 	require.ErrorAs(t, err, &respErr)
 	assert.Equal(t, uint(1001), respErr.Code)
 	assert.Equal(t, "resource not found", respErr.Message)
-	assert.Equal(t, "trace-xyz", respErr.TraceID)
-}
-
-// ── TraceID ───────────────────────────────────────────────────────────────────
-
-func TestInvoke_WithTraceID(t *testing.T) {
-	var gotTraceID string
-	srv := newSuccessServer(t, nil, func(r *http.Request) {
-		gotTraceID = r.Header.Get("X-Trace-ID")
-	})
-
-	c, err := httprpc.New(httprpc.Config{BaseURL: srv.URL}, nil)
-	require.NoError(t, err)
-
-	err = c.Invoke(context.Background(), http.MethodGet, nil, nil,
-		httprpc.WithPath("/api/ping"),
-		httprpc.WithTraceID("explicit-trace"),
-	)
-	require.NoError(t, err)
-	assert.Equal(t, "explicit-trace", gotTraceID)
-}
-
-func TestInvoke_TraceIDExtractor(t *testing.T) {
-	var gotTraceID string
-	srv := newSuccessServer(t, nil, func(r *http.Request) {
-		gotTraceID = r.Header.Get("X-Trace-ID")
-	})
-
-	c, err := httprpc.New(httprpc.Config{
-		BaseURL: srv.URL,
-		TraceIDExtractor: func(_ context.Context) string {
-			return "extracted-trace"
-		},
-	}, nil)
-	require.NoError(t, err)
-
-	err = c.Invoke(context.Background(), http.MethodGet, nil, nil,
-		httprpc.WithPath("/api/ping"),
-	)
-	require.NoError(t, err)
-	assert.Equal(t, "extracted-trace", gotTraceID)
-}
-
-func TestInvoke_WithTraceID_OverridesExtractor(t *testing.T) {
-	var gotTraceID string
-	srv := newSuccessServer(t, nil, func(r *http.Request) {
-		gotTraceID = r.Header.Get("X-Trace-ID")
-	})
-
-	c, err := httprpc.New(httprpc.Config{
-		BaseURL: srv.URL,
-		TraceIDExtractor: func(_ context.Context) string {
-			return "extractor-trace"
-		},
-	}, nil)
-	require.NoError(t, err)
-
-	err = c.Invoke(context.Background(), http.MethodGet, nil, nil,
-		httprpc.WithPath("/api/ping"),
-		httprpc.WithTraceID("override-trace"),
-	)
-	require.NoError(t, err)
-	assert.Equal(t, "override-trace", gotTraceID)
 }
 
 // ── 其他 CallOption ───────────────────────────────────────────────────────────
@@ -354,4 +295,46 @@ func TestClose_ReturnsNil(t *testing.T) {
 	c, err := httprpc.New(httprpc.Config{BaseURL: "http://localhost"}, nil)
 	require.NoError(t, err)
 	assert.NoError(t, c.Close(context.Background()))
+}
+
+// ── OpenTelemetry traceparent 传播 ───────────────────────────────────────────
+
+func TestInvoke_TraceparentPropagated(t *testing.T) {
+	// 注册真实 tracer provider + W3C propagator 到 OTel global
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer tp.Shutdown(context.Background())
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{},
+	))
+	defer func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+	}()
+
+	var gotTraceparent string
+	var gotXTraceID string
+	srv := newSuccessServer(t, nil, func(r *http.Request) {
+		gotTraceparent = r.Header.Get("Traceparent")
+		gotXTraceID = r.Header.Get("X-Trace-ID")
+	})
+
+	// 用 otelhttp 包装 transport，rpc/http 透传即可
+	httpClient := &http.Client{
+		Transport: otelhttp.NewTransport(http.DefaultTransport),
+		Timeout:   5 * time.Second,
+	}
+	c, err := httprpc.New(httprpc.Config{BaseURL: srv.URL, HTTPClient: httpClient}, nil)
+	require.NoError(t, err)
+
+	ctx, span := otel.Tracer("test").Start(context.Background(), "parent")
+	defer span.End()
+
+	err = c.Invoke(ctx, http.MethodGet, nil, nil, httprpc.WithPath("/api/ping"))
+	require.NoError(t, err)
+
+	assert.NotEmpty(t, gotTraceparent, "traceparent header should be propagated")
+	assert.Empty(t, gotXTraceID, "legacy X-Trace-ID must not be sent")
 }

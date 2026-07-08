@@ -24,8 +24,9 @@ type Config struct {
 	Timeout time.Duration
 	// ContentType 默认 Content-Type，不填则为 "application/json"
 	ContentType string
-	// TraceIDExtractor 从 ctx 自动提取 TraceID；可被 WithTraceID 逐次覆盖
-	TraceIDExtractor func(ctx context.Context) string
+	// HTTPClient 可选的自定义 HTTP 客户端。为 nil 时内部构造 &http.Client{Timeout: cfg.Timeout}。
+	// 调用方可传入用 otelhttp.NewTransport 包装过的 client 以注入 traceparent/baggage。
+	HTTPClient *http.Client
 	// 公司名称
 	Company string
 	// 项目名称
@@ -38,14 +39,10 @@ type Config struct {
 type HTTPError struct {
 	Code    uint   // HTTP 状态码
 	Message string // 响应体内容
-	TraceID string // 响应头 X-Trace-ID
 }
 
 func (e *HTTPError) Error() string {
-	if e.TraceID == "" {
-		return fmt.Sprintf("http error %d: %s", e.Code, e.Message)
-	}
-	return fmt.Sprintf("http error %d: %s (trace_id=%s)", e.Code, e.Message, e.TraceID)
+	return fmt.Sprintf("http error %d: %s", e.Code, e.Message)
 }
 
 type client struct {
@@ -66,10 +63,14 @@ func New(cfg Config, resolver rpc.Resolver) (rpc.Client, error) {
 	if cfg.ContentType == "" {
 		cfg.ContentType = "application/json"
 	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: cfg.Timeout}
+	}
 	return &client{
 		cfg:        cfg,
 		resolver:   resolver,
-		httpClient: &http.Client{Timeout: cfg.Timeout},
+		httpClient: httpClient,
 	}, nil
 }
 
@@ -100,12 +101,6 @@ func WithQuery(key, value string) rpc.CallOption {
 func WithTimeout(d time.Duration) rpc.CallOption {
 	return func(opts *rpc.CallOptions) {
 		opts.Timeout = d
-	}
-}
-
-func WithTraceID(traceID string) rpc.CallOption {
-	return func(opts *rpc.CallOptions) {
-		opts.TraceID = traceID
 	}
 }
 
@@ -160,15 +155,6 @@ func (c *client) Invoke(ctx context.Context, method string, req, resp any, opts 
 		httpReq.Header.Set(k, v)
 	}
 
-	// 8. 设置 X-Trace-ID：WithTraceID > TraceIDExtractor > 不设置
-	traceID := co.TraceID
-	if traceID == "" && c.cfg.TraceIDExtractor != nil {
-		traceID = c.cfg.TraceIDExtractor(ctx)
-	}
-	if traceID != "" {
-		httpReq.Header.Set("X-Trace-ID", traceID)
-	}
-
 	// 9. 设置 Query 参数
 	if len(co.Query) > 0 {
 		q := httpReq.URL.Query()
@@ -195,7 +181,6 @@ func (c *client) Invoke(ctx context.Context, method string, req, resp any, opts 
 		return &HTTPError{
 			Code:    uint(httpResp.StatusCode),
 			Message: string(body),
-			TraceID: httpResp.Header.Get("X-Trace-ID"),
 		}
 	}
 
@@ -210,7 +195,6 @@ func (c *client) Invoke(ctx context.Context, method string, req, resp any, opts 
 		return &rpc.ResponseError{
 			Code:    envelope.Code,
 			Message: envelope.Message,
-			TraceID: envelope.TraceID,
 		}
 	}
 

@@ -29,7 +29,6 @@ type CallOptions struct {
 	Headers map[string]string
 	Query   map[string]string
 	Timeout time.Duration
-	TraceID string // 显式覆盖，优先级高于 Config.TraceIDExtractor
 }
 
 // Response 是服务间通信的统一响应包络
@@ -37,7 +36,6 @@ type CallOptions struct {
 type Response struct {
 	Code    uint            `json:"code"`
 	Message string          `json:"message"`
-	TraceID string          `json:"trace_id,omitempty"`
 	Data    json.RawMessage `json:"data,omitempty"`
 }
 
@@ -45,14 +43,10 @@ type Response struct {
 type ResponseError struct {
 	Code    uint
 	Message string
-	TraceID string
 }
 
 func (e *ResponseError) Error() string {
-	if e.TraceID == "" {
-		return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message)
-	}
-	return fmt.Sprintf("rpc error %d: %s (trace_id=%s)", e.Code, e.Message, e.TraceID)
+	return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message)
 }
 
 // Client 是通用 RPC 客户端接口
