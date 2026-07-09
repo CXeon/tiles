@@ -55,7 +55,7 @@ import (
 
 // 创建网关客户端
 client, err := traefik.NewClient(ctx, &traefik.Provider{
-    Type:      "redis",
+    KVType:    traefik.ProviderTypeRedis,
     Endpoints: []string{"localhost:6379"},
 })
 if err != nil {

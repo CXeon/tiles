@@ -168,6 +168,14 @@ func normalizePath(p string) string {
 	return path.Clean(p)
 }
 
+func kvKeyFromZKPath(p string) string {
+	p = path.Clean(p)
+	if p == "/" {
+		return ""
+	}
+	return strings.TrimPrefix(p, "/")
+}
+
 func (s *zkStore) ensureParentPath(ctx context.Context, zkPath string) error {
 	parent := path.Dir(zkPath)
 	if parent == "/" || parent == "." {
@@ -212,7 +220,7 @@ func (s *zkStore) recursiveGet(ctx context.Context, zkPath string, result map[st
 		return fmt.Errorf("zk get %s: %w", zkPath, err)
 	}
 
-	result[zkPath] = data
+	result[kvKeyFromZKPath(zkPath)] = data
 
 	// Get children
 	children, _, err := s.conn.Children(zkPath)

@@ -29,7 +29,7 @@ func main() {
 
     // 创建 KV Store Provider（以 Redis 为例）
     provider := &traefik.Provider{
-        Type: "redis",
+        KVType:    traefik.ProviderTypeRedis,
         Endpoints: []string{"localhost:6379"},
     }
 
@@ -78,7 +78,6 @@ func main() {
 
 ```go
 client, err := traefik.NewClient(ctx, provider,
-    traefik.WithMiddlewares([]string{"ForwardAuth", "RateLimit"}),
     traefik.WithExcludeAuthPaths([]string{"/public", "/health"}),
     traefik.WithHealthCheckPath("/ping"),
 )
@@ -108,7 +107,7 @@ go func() {
 #### Redis
 ```go
 provider := &traefik.Provider{
-    Type: "redis",
+    KVType: traefik.ProviderTypeRedis,
     Endpoints: []string{"localhost:6379"},
     Password: "your-password",  // 可选
 }
@@ -117,7 +116,7 @@ provider := &traefik.Provider{
 #### Consul
 ```go
 provider := &traefik.Provider{
-    Type: "consul",
+    KVType: traefik.ProviderTypeConsul,
     Endpoints: []string{"localhost:8500"},
 }
 ```
@@ -125,7 +124,7 @@ provider := &traefik.Provider{
 #### Etcd
 ```go
 provider := &traefik.Provider{
-    Type: "etcd",
+    KVType: traefik.ProviderTypeEtcd,
     Endpoints: []string{"localhost:2379"},
 }
 ```
@@ -133,7 +132,7 @@ provider := &traefik.Provider{
 #### ZooKeeper
 ```go
 provider := &traefik.Provider{
-    Type: "zookeeper",
+    KVType: traefik.ProviderTypeZooKeeper,
     Endpoints: []string{"localhost:2181"},
 }
 ```
@@ -223,17 +222,16 @@ PathPrefix(`/mycompany/myproject/myservice/`)
 
 ### 配置认证中间件
 
+注册服务实例时会自动引用 `{Env}.{Cluster}.{Company}.{Project}.ForwardAuth` 中间件；中间件定义由 `provision.Provisioner` 写入 KV Store。
+
 ```go
-client, err := traefik.NewClient(ctx, provider,
-    traefik.WithMiddlewares([]string{"ForwardAuth"}),
-)
+client, err := traefik.NewClient(ctx, provider)
 ```
 
 ### 配置公开路由（排除认证）
 
 ```go
 client, err := traefik.NewClient(ctx, provider,
-    traefik.WithMiddlewares([]string{"ForwardAuth"}),
     traefik.WithExcludeAuthPaths([]string{
         "/mycompany/myproject/myservice/public",
         "/mycompany/myproject/myservice/health",
