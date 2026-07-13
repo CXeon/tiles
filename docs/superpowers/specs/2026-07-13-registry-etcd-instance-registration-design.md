@@ -3,7 +3,7 @@
 - 日期：2026-07-13
 - 模块：`github.com/CXeon/tiles/registry`
 - 对应问题：风险 1——服务级 key、聚合 endpoints 和单 lease 导致实例生命周期互相覆盖
-- 状态：待审核
+- 状态：已批准
 - 兼容性：允许 breaking change；当前没有需要迁移的已部署 etcd 数据，不兼容旧 key、旧 value 和旧 Registry API
 
 ## 1. 目标
