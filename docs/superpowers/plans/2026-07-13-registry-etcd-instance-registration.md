@@ -1,43 +1,56 @@
-# Registry/etcd Instance-Level Registration Implementation Plan
+# Registry/etcd 实例级注册实现计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **供执行计划的智能体使用：** 必须使用 `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans`，逐项执行本计划。每个步骤使用复选框（`- [ ]`）跟踪状态。
 
-**Goal:** Replace the service-level etcd list with one leased KV per Registry-generated UUID v7 instance, and update registration, discovery, watch, cache, and selection APIs around that model.
+**目标：** 将服务级 etcd 列表替换为“每个由 Registry 生成 UUID v7 的实例对应一个独立租约 KV”，并围绕该模型更新注册、发现、监听、缓存和实例选择 API。
 
-**Architecture:** Keep etcd as the source of truth, with keys shaped as `{env}/{cluster}/{company}/{project}/{protocol}/{color}/{service}/instances/{instanceID}` and a single `Endpoint` JSON value. Split key parsing, canonical process-local caching, registration lifecycle, and discovery/watch into focused files; expose `CompanyRegistry` only as a snapshot view derived from the canonical instance map.
+**架构：** etcd 是注册数据源；key 采用 `{env}/{cluster}/{company}/{project}/{protocol}/{color}/{service}/instances/{instanceID}`，value 是单个 `Endpoint` JSON。将 key 解析、进程内规范缓存、注册生命周期以及发现/监听拆分到职责单一的文件中；`CompanyRegistry` 仅作为从规范实例 map 派生出的快照视图对外暴露。
 
-**Tech Stack:** Go 1.25.5, etcd client/server v3.6.7, `github.com/google/uuid` v1.6.0, `github.com/bytedance/sonic`, `github.com/stretchr/testify`.
+**技术栈：** Go 1.25.5、etcd client/server v3.6.7、`github.com/google/uuid` v1.6.0、`github.com/bytedance/sonic`、`github.com/stretchr/testify`。
 
 ---
 
-## File map
+## 文件变更总览
 
-- Modify `go.mod`, `go.sum`: make `github.com/google/uuid` direct and add embedded etcd for repeatable integration tests.
-- Modify `registry/registry.go`: final `Client` contract and registry errors.
-- Modify `registry/types.go`: add `DiscoveryScope` and `ServiceTarget`; remove legacy option types after the cutover.
-- Modify `registry/etcd/registry.go`: public adapter, normalization, final interface assertion.
-- Modify `registry/etcd/handler.go`: retain only shared handler state and load-balancer construction.
-- Delete `registry/etcd/helper.go`: replace list-oriented key/value helpers with focused files below.
-- Create `registry/etcd/key.go`: canonical key/prefix construction and instance-key parsing.
-- Create `registry/etcd/cache.go`: canonical `map[serviceKey]map[instanceKey]Endpoint` and snapshot construction.
-- Create `registry/etcd/registration.go`: register, keepalive, deregister, ownership checks, and close.
-- Create `registry/etcd/discovery.go`: scope normalization, Discover, Watch event application, and GetService.
-- Create `registry/etcd/testutil_test.go`: embedded etcd and shared endpoint fixtures.
-- Create `registry/etcd/key_test.go`, `cache_test.go`, `registration_test.go`, `discovery_test.go`: focused unit/integration coverage.
-- Modify `registry/README.md`, `registry/etcd/README.md`: document the breaking API and instance-level model.
+- 修改 `go.mod`、`go.sum`：将 `github.com/google/uuid` 调整为直接依赖，并添加嵌入式 etcd 以支持可重复的集成测试。
+- 修改 `registry/registry.go`：定义最终 `Client` 契约和 Registry 错误。
+- 修改 `registry/types.go`：添加 `DiscoveryScope` 和 `ServiceTarget`；完成切换后删除旧 option 类型。
+- 修改 `registry/etcd/registry.go`：实现公开 API 适配、归一化以及最终接口断言。
+- 修改 `registry/etcd/handler.go`：仅保留共享的 handler 状态和负载均衡器构造逻辑。
+- 删除 `registry/etcd/helper.go`：用下列职责单一的文件替代面向 endpoint 列表的 key/value helper。
+- 新建 `registry/etcd/key.go`：构造规范 key/prefix，并解析实例 key。
+- 新建 `registry/etcd/cache.go`：实现规范 `map[serviceKey]map[instanceKey]Endpoint` 缓存及快照构造。
+- 新建 `registry/etcd/registration.go`：实现注册、续租、注销、所有权检查和关闭流程。
+- 新建 `registry/etcd/discovery.go`：实现 scope 归一化、Discover、Watch 事件处理和 GetService。
+- 新建 `registry/etcd/testutil_test.go`：提供嵌入式 etcd 和共享 Endpoint 测试夹具。
+- 新建 `registry/etcd/key_test.go`、`cache_test.go`、`registration_test.go`、`discovery_test.go`：提供聚焦的单元测试和集成测试。
+- 修改 `registry/README.md`、`registry/etcd/README.md`：记录 breaking API 和实例级数据模型。
 
-The current repository baseline is green with `go test ./...`; there are no existing Registry tests and no Go callers of the Registry API outside `registry/`.
+当前仓库基线执行 `go test ./...` 全部通过；Registry 目前没有测试，`registry/` 之外也没有调用 Registry API 的 Go 代码。
 
-### Task 1: Establish the embedded-etcd test harness
+## 审阅导航
 
-**Files:**
-- Modify: `go.mod`
-- Modify: `go.sum`
-- Create: `registry/etcd/testutil_test.go`
+| 任务 | 交付结果 | 审阅时重点关注 |
+|---|---|---|
+| 1. 测试基座 | 嵌入式 etcd 和共享测试夹具 | 是否接受新增 `go.etcd.io/etcd/server/v3` 测试依赖 |
+| 2. 契约与 key | 新公开类型、错误和规范 key helper | key 层级、路径转义、旧 option 的阶段性保留 |
+| 3. 规范缓存 | `map[serviceKey]map[instanceKey]Endpoint` | 快照是否深拷贝、scope 替换是否清理陈旧数据、负载均衡器是否延续 |
+| 4. 注册生命周期 | UUID v7、独立 lease、原子注册和安全注销 | InstanceID 所有权、失败清理、lease 所有权事务、关闭语义 |
+| 5. Discover | 当前项目和追加 scope 的项目级前缀查询 | 当前 scope 必含、去重、Color 隔离、失败时缓存不变 |
+| 6. Watch | 单 Endpoint PUT 和按 key DELETE | 项目级 `WithPrefix`、DELETE 不依赖 value、风险 2/3 不越界 |
+| 7. API 切换 | ServiceTarget、GetService 和旧实现清理 | breaking change 是否完整、缓存 slice 是否与负载均衡输入隔离 |
+| 8. 文档与验证 | README、race/vet/全仓测试 | 旧 API 是否完全消失、验证矩阵是否充分 |
 
-- [ ] **Step 1: Write the test harness and smoke test before adding the server dependency**
+### 任务 1：建立嵌入式 etcd 测试基座
 
-Create `registry/etcd/testutil_test.go`:
+**文件：**
+- 修改：`go.mod`
+- 修改：`go.sum`
+- 新建：`registry/etcd/testutil_test.go`
+
+- [ ] **步骤 1：在添加 server 依赖前编写测试基座和冒烟测试**
+
+新建 `registry/etcd/testutil_test.go`：
 
 ```go
 package etcd
@@ -134,19 +147,19 @@ func TestEmbeddedEtcd(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run the smoke test and verify the missing module failure**
+- [ ] **步骤 2：运行冒烟测试，确认因缺少模块而失败**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/etcd -run TestEmbeddedEtcd -count=1
 ```
 
-Expected: FAIL with `no required module provides package go.etcd.io/etcd/server/v3/embed`.
+预期：失败，并出现 `no required module provides package go.etcd.io/etcd/server/v3/embed`。
 
-- [ ] **Step 3: Add the exact test dependency and promote UUID to a direct dependency**
+- [ ] **步骤 3：添加精确版本的测试依赖，并将 UUID 调整为直接依赖**
 
-Run:
+运行：
 
 ```bash
 go get go.etcd.io/etcd/server/v3@v3.6.7
@@ -154,36 +167,36 @@ go get github.com/google/uuid@v1.6.0
 go mod tidy
 ```
 
-Expected: `go.mod` lists both modules as direct requirements; `go.sum` contains the embedded server dependency graph.
+预期：`go.mod` 将两个模块列为直接依赖；`go.sum` 包含嵌入式 etcd server 的依赖图。
 
-- [ ] **Step 4: Run the smoke test**
+- [ ] **步骤 4：再次运行冒烟测试**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/etcd -run TestEmbeddedEtcd -count=1
 ```
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 5: Commit the test foundation**
+- [ ] **步骤 5：提交测试基座**
 
 ```bash
 git add go.mod go.sum registry/etcd/testutil_test.go
 git commit -m "test(registry): add embedded etcd harness"
 ```
 
-### Task 2: Define the new contract and canonical key codec
+### 任务 2：定义新契约和规范 key 编解码器
 
-**Files:**
-- Modify: `registry/registry.go`
-- Modify: `registry/types.go`
-- Create: `registry/etcd/key.go`
-- Create: `registry/etcd/key_test.go`
+**文件：**
+- 修改：`registry/registry.go`
+- 修改：`registry/types.go`
+- 新建：`registry/etcd/key.go`
+- 新建：`registry/etcd/key_test.go`
 
-- [ ] **Step 1: Write failing key and scope tests**
+- [ ] **步骤 1：编写预期失败的 key 和 scope 测试**
 
-Create `registry/etcd/key_test.go`:
+新建 `registry/etcd/key_test.go`：
 
 ```go
 package etcd
@@ -241,19 +254,19 @@ func TestParseInstanceKeyRejectsWrongShape(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run the tests and verify missing symbols**
+- [ ] **步骤 2：运行测试，确认因符号尚未定义而失败**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/etcd -run 'Test(Build|Parse)' -count=1
 ```
 
-Expected: FAIL because `DiscoveryScope`, `serviceKey`, and key helpers are undefined.
+预期：失败，因为 `DiscoveryScope`、`serviceKey` 和 key helper 尚未定义。
 
-- [ ] **Step 3: Add the final public types and errors while retaining legacy option types temporarily**
+- [ ] **步骤 3：添加最终公开类型和错误，同时暂时保留旧 option 类型**
 
-Add to `registry/types.go`:
+在 `registry/types.go` 中添加：
 
 ```go
 type DiscoveryScope struct {
@@ -268,7 +281,7 @@ type ServiceTarget struct {
 }
 ```
 
-Add to the error block in `registry/registry.go`:
+在 `registry/registry.go` 的错误变量块中添加：
 
 ```go
 ErrAlreadyRegistered          = errors.New("registry client is already registered")
@@ -279,7 +292,7 @@ ErrInvalidServiceTarget       = errors.New("invalid service target")
 ErrClientClosed               = errors.New("registry client is closed")
 ```
 
-Change `registry.Client` to the final signatures, but leave the legacy option declarations in `registry/types.go` until Task 7 so the old etcd methods continue compiling during component construction:
+将 `registry.Client` 改为最终签名，但在任务 7 之前保留 `registry/types.go` 中的旧 option 声明，确保构建新组件期间旧 etcd 方法仍可编译：
 
 ```go
 type Client interface {
@@ -292,9 +305,9 @@ type Client interface {
 }
 ```
 
-- [ ] **Step 4: Implement the key codec**
+- [ ] **步骤 4：实现 key 编解码器**
 
-Create `registry/etcd/key.go` with these exact responsibilities:
+新建 `registry/etcd/key.go`，严格承担以下职责：
 
 ```go
 package etcd
@@ -404,33 +417,33 @@ func parseInstanceKey(key string) (serviceKey, string, error) {
 }
 ```
 
-- [ ] **Step 5: Run focused and package tests**
+- [ ] **步骤 5：运行聚焦测试和包测试**
 
-Run:
+运行：
 
 ```bash
 gofmt -w registry/registry.go registry/types.go registry/etcd/key.go registry/etcd/key_test.go
 go test ./registry/... -run 'Test(Build|Parse)' -count=1
 ```
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 6: Commit the contract and key model**
+- [ ] **步骤 6：提交契约和 key 模型**
 
 ```bash
 git add registry/registry.go registry/types.go registry/etcd/key.go registry/etcd/key_test.go
 git commit -m "feat(registry): define instance-level key model"
 ```
 
-### Task 3: Add the canonical process-local cache
+### 任务 3：添加进程内规范缓存
 
-**Files:**
-- Create: `registry/etcd/cache.go`
-- Create: `registry/etcd/cache_test.go`
+**文件：**
+- 新建：`registry/etcd/cache.go`
+- 新建：`registry/etcd/cache_test.go`
 
-- [ ] **Step 1: Write failing cache behavior tests**
+- [ ] **步骤 1：编写预期失败的缓存行为测试**
 
-Create `registry/etcd/cache_test.go`:
+新建 `registry/etcd/cache_test.go`：
 
 ```go
 package etcd
@@ -515,19 +528,19 @@ func TestEndpointCachePreservesLoadBalancerAcrossScopeReplacement(t *testing.T) 
 }
 ```
 
-- [ ] **Step 2: Run the tests and verify the missing cache failure**
+- [ ] **步骤 2：运行测试，确认因缓存尚未实现而失败**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/etcd -run TestEndpointCache -count=1
 ```
 
-Expected: FAIL because `endpointCache` is undefined.
+预期：失败，因为 `endpointCache` 尚未定义。
 
-- [ ] **Step 3: Implement the cache without storing endpoint slices as authority**
+- [ ] **步骤 3：实现缓存，不把 endpoint slice 作为规范状态**
 
-Create `registry/etcd/cache.go` with:
+新建 `registry/etcd/cache.go`，内容如下：
 
 ```go
 package etcd
@@ -670,35 +683,35 @@ func (c *endpointCache) endpointsFor(service serviceKey) ([]registry.Endpoint, r
 }
 ```
 
-- [ ] **Step 4: Run the cache tests under the race detector**
+- [ ] **步骤 4：在竞态检测器下运行缓存测试**
 
-Run:
+运行：
 
 ```bash
 gofmt -w registry/etcd/cache.go registry/etcd/cache_test.go
 go test -race ./registry/etcd -run TestEndpointCache -count=1
 ```
 
-Expected: PASS with no race report.
+预期：通过，且没有竞态报告。
 
-- [ ] **Step 5: Commit the canonical cache**
+- [ ] **步骤 5：提交规范缓存**
 
 ```bash
 git add registry/etcd/cache.go registry/etcd/cache_test.go
 git commit -m "feat(registry): add instance-keyed discovery cache"
 ```
 
-### Task 4: Implement registration, ownership, and lifecycle state
+### 任务 4：实现注册、所有权和生命周期状态
 
-**Files:**
-- Modify: `registry/etcd/handler.go`
-- Modify: `registry/etcd/registry.go`
-- Create: `registry/etcd/registration.go`
-- Create: `registry/etcd/registration_test.go`
+**文件：**
+- 修改：`registry/etcd/handler.go`
+- 修改：`registry/etcd/registry.go`
+- 新建：`registry/etcd/registration.go`
+- 新建：`registry/etcd/registration_test.go`
 
-- [ ] **Step 1: Write failing public registration tests**
+- [ ] **步骤 1：编写预期失败的公开注册 API 测试**
 
-Create table-driven tests in `registry/etcd/registration_test.go` covering these exact cases:
+在 `registry/etcd/registration_test.go` 中编写表驱动测试，精确覆盖以下场景：
 
 ```go
 func TestRegisterGeneratesUUIDV7AndStoresOneEndpoint(t *testing.T) {
@@ -1006,19 +1019,19 @@ func TestClosedClientRejectsRegistrationLifecycleOperations(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run the registration tests and verify signature/state failures**
+- [ ] **步骤 2：运行注册测试，确认因签名和状态尚未实现而失败**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/etcd -run 'Test(Register|Concurrent|TwoClients|Revoking|Deregister|ClosedClient)' -count=1
 ```
 
-Expected: FAIL because the public signature, registration state, UUID generator, and ownership transaction are not implemented.
+预期：失败，因为公开签名、注册状态、UUID 生成器和所有权事务尚未实现。
 
-- [ ] **Step 3: Add final registration state to the handler**
+- [ ] **步骤 3：向 handler 添加最终注册状态**
 
-Add these definitions in `registration.go` and fields in `handler.go`:
+在 `registration.go` 中添加以下定义，并在 `handler.go` 中添加相应字段：
 
 ```go
 type registrationState struct {
@@ -1041,7 +1054,7 @@ func generateUUIDv7() (string, error) {
 }
 ```
 
-Add to `handler`:
+在 `handler` 中添加：
 
 ```go
 registrationMu sync.Mutex
@@ -1052,7 +1065,7 @@ newLease       leaseFactory
 cache          *endpointCache
 ```
 
-Initialize the fields in `NewRegistry` without referencing `h` inside its own composite literal:
+在 `NewRegistry` 中初始化这些字段，不要在 `h` 自身的复合字面量中引用 `h`：
 
 ```go
 h := &handler{
@@ -1063,11 +1076,11 @@ h := &handler{
 h.cache = newEndpointCache(h.createLoadBalancer)
 ```
 
-Keep legacy cache fields only until Task 7 removes old methods, and mirror the successful registration endpoint into `currentEndpoint` until the new Discover/Watch/GetService cutover is complete.
+旧缓存字段只保留到任务 7 删除旧方法为止；在新的 Discover/Watch/GetService 完成切换前，将成功注册的 Endpoint 同步到 `currentEndpoint`，保持中间提交可工作。
 
-- [ ] **Step 4: Implement atomic Register**
+- [ ] **步骤 4：实现原子 Register**
 
-Replace the old list-oriented registration with:
+用以下实现替换旧的 endpoint 列表注册流程：
 
 ```go
 func (h *handler) register(ctx context.Context, input registry.Endpoint) (registry.Endpoint, error) {
@@ -1152,7 +1165,7 @@ func consumeKeepAlive(ctx context.Context, responses <-chan *clientv3.LeaseKeepA
 }
 ```
 
-Define and use this bounded cleanup helper in every post-Grant failure path:
+定义以下有超时边界的清理 helper，并在 Grant 之后的每条失败路径中使用：
 
 ```go
 const cleanupTimeout = 5 * time.Second
@@ -1165,9 +1178,9 @@ func releaseLease(lease clientv3.Lease, leaseID clientv3.LeaseID) {
 }
 ```
 
-- [ ] **Step 5: Implement ownership-safe Deregister and Close**
+- [ ] **步骤 5：实现具备所有权保护的 Deregister 和 Close**
 
-Use the lease comparison transaction exactly as follows:
+严格使用以下 lease 比较事务：
 
 ```go
 func (h *handler) deregister(ctx context.Context) error {
@@ -1202,7 +1215,7 @@ func (h *handler) releaseRegistrationLocked(state *registrationState) {
 }
 ```
 
-Implement Close as an idempotent terminal transition; do not clear registration after an uncertain Deregister network error:
+将 Close 实现为幂等的终止状态转换；Deregister 因网络错误无法确定结果时不得清除 registration：
 
 ```go
 func (h *handler) close(ctx context.Context) error {
@@ -1228,9 +1241,9 @@ func (h *handler) close(ctx context.Context) error {
 }
 ```
 
-- [ ] **Step 6: Change the public Register/Deregister adapter**
+- [ ] **步骤 6：修改公开 Register/Deregister 适配层**
 
-In `registry/etcd/registry.go`:
+在 `registry/etcd/registry.go` 中：
 
 ```go
 func (r *Registry) Register(ctx context.Context, endpoint registry.Endpoint) (registry.Endpoint, error) {
@@ -1257,34 +1270,34 @@ func normalizeEndpoint(endpoint registry.Endpoint) (registry.Endpoint, error) {
 }
 ```
 
-- [ ] **Step 7: Run integration and race tests**
+- [ ] **步骤 7：运行集成测试和竞态测试**
 
-Run:
+运行：
 
 ```bash
 gofmt -w registry/etcd/handler.go registry/etcd/registry.go registry/etcd/registration.go registry/etcd/registration_test.go
 go test -race ./registry/etcd -run 'Test(Register|Concurrent|TwoClients|Revoking|Deregister|ClosedClient)' -count=1
 ```
 
-Expected: PASS, including two independent leased KVs and ownership-loss protection.
+预期：通过，包括两个相互独立的租约 KV 以及所有权丢失保护。
 
-- [ ] **Step 8: Commit registration lifecycle**
+- [ ] **步骤 8：提交注册生命周期实现**
 
 ```bash
 git add registry/etcd/handler.go registry/etcd/registry.go registry/etcd/registration.go registry/etcd/registration_test.go
 git commit -m "feat(registry): register independently leased instances"
 ```
 
-### Task 5: Implement project-scoped Discover and atomic cache replacement
+### 任务 5：实现项目级 Discover 和原子缓存替换
 
-**Files:**
-- Create: `registry/etcd/discovery.go`
-- Create: `registry/etcd/discovery_test.go`
-- Modify: `registry/etcd/registry.go`
+**文件：**
+- 新建：`registry/etcd/discovery.go`
+- 新建：`registry/etcd/discovery_test.go`
+- 修改：`registry/etcd/registry.go`
 
-- [ ] **Step 1: Write failing scope normalization tests**
+- [ ] **步骤 1：编写预期失败的 scope 归一化测试**
 
-Add to `discovery_test.go`:
+在 `discovery_test.go` 中添加：
 
 ```go
 func TestNormalizeScopesAlwaysIncludesCurrentAndDeduplicates(t *testing.T) {
@@ -1307,9 +1320,9 @@ func TestNormalizeScopesRejectsIncompleteScope(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Write failing Discover integration tests**
+- [ ] **步骤 2：编写预期失败的 Discover 集成测试**
 
-Add this helper and the integration tests to `discovery_test.go`; raw etcd writes use one `Endpoint` JSON per key:
+在 `discovery_test.go` 中添加以下 helper 和集成测试；直接写入 etcd 时，每个 key 使用一个 `Endpoint` JSON：
 
 ```go
 func putTestInstance(
@@ -1430,19 +1443,19 @@ func TestDiscoverReturnsDetachedMapSliceAndExtra(t *testing.T) {
 }
 ```
 
-- [ ] **Step 3: Verify the new tests fail**
+- [ ] **步骤 3：确认新测试按预期失败**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/etcd -run 'Test(NormalizeScopes|Discover)' -count=1
 ```
 
-Expected: FAIL because scope normalization and prefix Range discovery are not implemented.
+预期：失败，因为 scope 归一化和前缀 Range 发现尚未实现。
 
-- [ ] **Step 4: Implement scope normalization and Discover**
+- [ ] **步骤 4：实现 scope 归一化和 Discover**
 
-In `discovery.go`:
+在 `discovery.go` 中：
 
 ```go
 func normalizeScopes(current registry.Endpoint, additional []registry.DiscoveryScope) ([]registry.DiscoveryScope, error) {
@@ -1516,36 +1529,36 @@ func (h *handler) discover(ctx context.Context, additional []registry.DiscoveryS
 }
 ```
 
-Wire `Registry.Discover(ctx, additionalScopes...)` directly to this method.
+将 `Registry.Discover(ctx, additionalScopes...)` 直接连接到该方法。
 
-- [ ] **Step 5: Run discovery tests under the race detector**
+- [ ] **步骤 5：在竞态检测器下运行发现测试**
 
-Run:
+运行：
 
 ```bash
 gofmt -w registry/etcd/discovery.go registry/etcd/discovery_test.go registry/etcd/registry.go
 go test -race ./registry/etcd -run 'Test(NormalizeScopes|Discover)' -count=1
 ```
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 6: Commit discovery**
+- [ ] **步骤 6：提交发现功能**
 
 ```bash
 git add registry/etcd/discovery.go registry/etcd/discovery_test.go registry/etcd/registry.go
 git commit -m "feat(registry): discover project-scoped instances"
 ```
 
-### Task 6: Adapt Watch to single-instance PUT and key-only DELETE events
+### 任务 6：使 Watch 适配单实例 PUT 和仅含 key 的 DELETE 事件
 
-**Files:**
-- Modify: `registry/etcd/discovery.go`
-- Modify: `registry/etcd/discovery_test.go`
-- Modify: `registry/etcd/registry.go`
+**文件：**
+- 修改：`registry/etcd/discovery.go`
+- 修改：`registry/etcd/discovery_test.go`
+- 修改：`registry/etcd/registry.go`
 
-- [ ] **Step 1: Write failing event application tests**
+- [ ] **步骤 1：编写预期失败的事件处理测试**
 
-Add:
+添加：
 
 ```go
 func TestApplyWatchEventUpsertsOneInstanceAndDeletesByKey(t *testing.T) {
@@ -1637,19 +1650,19 @@ func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T
 }
 ```
 
-- [ ] **Step 2: Run tests and verify old list decoding fails**
+- [ ] **步骤 2：运行测试，确认旧列表解码逻辑失败**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/etcd -run 'Test(ApplyWatchEvent|WatchUsesProjectPrefix)' -count=1
 ```
 
-Expected: FAIL because the old Watch expects a service-level endpoint list and reads DELETE values.
+预期：失败，因为旧 Watch 期望服务级 endpoint 列表，并会读取 DELETE 事件的 value。
 
-- [ ] **Step 3: Implement Watch event application**
+- [ ] **步骤 3：实现 Watch 事件处理**
 
-Add to `discovery.go`:
+在 `discovery.go` 中添加：
 
 ```go
 func (h *handler) applyWatchEvent(event *clientv3.Event) error {
@@ -1707,40 +1720,40 @@ func (h *handler) watchPrefix(ctx context.Context, prefix string) {
 }
 ```
 
-The caller-context, initial-revision handoff, repeat-Watch, and asynchronous error semantics remain deliberately unchanged for risks 2 and 3.
+调用方 context、初始 revision 衔接、重复 Watch 和异步错误语义刻意保持不变，留给风险 2 和风险 3 处理。
 
-- [ ] **Step 4: Wire and verify Watch**
+- [ ] **步骤 4：连接并验证 Watch**
 
-Wire `Registry.Watch(ctx, additionalScopes...)` to `handler.watch`. Then run:
+将 `Registry.Watch(ctx, additionalScopes...)` 连接到 `handler.watch`，然后运行：
 
 ```bash
 gofmt -w registry/etcd/discovery.go registry/etcd/discovery_test.go registry/etcd/registry.go
 go test -race ./registry/etcd -run 'Test(ApplyWatchEvent|WatchUsesProjectPrefix)' -count=1
 ```
 
-Expected: PASS; DELETE succeeds with an empty event value.
+预期：通过；DELETE 事件的 value 为空时仍能正确删除。
 
-- [ ] **Step 5: Commit Watch adaptation**
+- [ ] **步骤 5：提交 Watch 适配**
 
 ```bash
 git add registry/etcd/discovery.go registry/etcd/discovery_test.go registry/etcd/registry.go
 git commit -m "feat(registry): watch instance-level keys"
 ```
 
-### Task 7: Finalize ServiceTarget selection and remove legacy implementation
+### 任务 7：完成 ServiceTarget 实例选择并删除旧实现
 
-**Files:**
-- Modify: `registry/types.go`
-- Modify: `registry/registry.go`
-- Modify: `registry/etcd/handler.go`
-- Modify: `registry/etcd/registry.go`
-- Modify: `registry/etcd/discovery.go`
-- Modify: `registry/etcd/discovery_test.go`
-- Delete: `registry/etcd/helper.go`
+**文件：**
+- 修改：`registry/types.go`
+- 修改：`registry/registry.go`
+- 修改：`registry/etcd/handler.go`
+- 修改：`registry/etcd/registry.go`
+- 修改：`registry/etcd/discovery.go`
+- 修改：`registry/etcd/discovery_test.go`
+- 删除：`registry/etcd/helper.go`
 
-- [ ] **Step 1: Write failing ServiceTarget and interface tests**
+- [ ] **步骤 1：编写预期失败的 ServiceTarget 和接口测试**
 
-Add:
+添加：
 
 ```go
 func TestNormalizeServiceTargetDefaultsCurrentScope(t *testing.T) {
@@ -1792,19 +1805,19 @@ func TestClosedClientRejectsDiscoveryOperations(t *testing.T) {
 var _ registry.Client = (*Registry)(nil)
 ```
 
-- [ ] **Step 2: Run tests and verify target/cutover failures**
+- [ ] **步骤 2：运行测试，确认目标解析和切换尚未完成**
 
-Run:
+运行：
 
 ```bash
 go test ./registry/... -run 'Test(NormalizeServiceTarget|GetService|ClosedClient)' -count=1
 ```
 
-Expected: FAIL because GetService still uses legacy options or `normalizeServiceTarget` is missing; the interface assertion also fails until all signatures match.
+预期：失败，因为 GetService 仍使用旧 option，或者 `normalizeServiceTarget` 尚未实现；在所有签名一致前，接口断言也会失败。
 
-- [ ] **Step 3: Implement target normalization and selection**
+- [ ] **步骤 3：实现目标归一化和实例选择**
 
-Add:
+添加：
 
 ```go
 func normalizeServiceTarget(current registry.Endpoint, target registry.ServiceTarget) (serviceKey, error) {
@@ -1841,24 +1854,24 @@ func (h *handler) getService(ctx context.Context, target registry.ServiceTarget)
 }
 ```
 
-The local slice returned by `endpointsFor` is intentionally detached because the current round-robin balancer sorts its input.
+`endpointsFor` 返回的本地 slice 必须与缓存分离，因为当前轮询负载均衡器会对输入进行排序。
 
-- [ ] **Step 4: Complete the public cutover and delete legacy state**
+- [ ] **步骤 4：完成公开 API 切换并删除旧状态**
 
-Perform all of the following in one compile-preserving edit:
+在一次保持可编译的修改中完成以下全部操作：
 
-- Change `Registry.GetService` to accept `registry.ServiceTarget`.
-- Remove `ServiceOpt`, `ServiceOption`, `WithGetOptComProj`, `GetServiceOpt`, `GetServiceOption`, `WithGetCompany`, and `WithGetProject` from `registry/types.go`.
-- Remove obsolete errors `ErrEmptyService`, `ErrEmptyServices`, `ErrEmptyCompanyOrProject`, `ErrCurrentEndpointNil`, and `ErrComProjEmpty` from `registry/registry.go` after `rg` confirms no references.
-- Remove `currentEndpoint`, `endpoints`, `lock`, global `lease`, and global `leaseID` from `handler`.
-- Move `createLoadBalancer` from `helper.go` to `handler.go`.
-- Delete the old list marshal/unmarshal, GET-list, PUT-list, service Watch, and option-based GetService code by deleting `helper.go` and the replaced sections of `handler.go`.
-- Keep `Endpoint.ID()` because it remains a public helper, but do not call it when constructing etcd keys.
-- Add `var _ registry.Client = (*Registry)(nil)` to `registry/etcd/registry.go`.
+- 将 `Registry.GetService` 改为接收 `registry.ServiceTarget`。
+- 从 `registry/types.go` 删除 `ServiceOpt`、`ServiceOption`、`WithGetOptComProj`、`GetServiceOpt`、`GetServiceOption`、`WithGetCompany` 和 `WithGetProject`。
+- 使用 `rg` 确认无引用后，从 `registry/registry.go` 删除废弃错误 `ErrEmptyService`、`ErrEmptyServices`、`ErrEmptyCompanyOrProject`、`ErrCurrentEndpointNil` 和 `ErrComProjEmpty`。
+- 从 `handler` 删除 `currentEndpoint`、`endpoints`、`lock`、全局 `lease` 和全局 `leaseID`。
+- 将 `createLoadBalancer` 从 `helper.go` 移到 `handler.go`。
+- 删除 `helper.go` 及 `handler.go` 中已被替换的部分，以移除旧列表 marshal/unmarshal、GET-list、PUT-list、服务级 Watch 和基于 option 的 GetService 代码。
+- 保留 `Endpoint.ID()`，因为它仍是公开 helper；但构造 etcd key 时不得调用它。
+- 在 `registry/etcd/registry.go` 中添加 `var _ registry.Client = (*Registry)(nil)`。
 
-- [ ] **Step 5: Run focused tests and compile all packages**
+- [ ] **步骤 5：运行聚焦测试并编译所有包**
 
-Run:
+运行：
 
 ```bash
 gofmt -w registry/registry.go registry/types.go registry/etcd/handler.go registry/etcd/registry.go registry/etcd/discovery.go registry/etcd/discovery_test.go
@@ -1866,24 +1879,24 @@ go test -race ./registry/... -count=1
 go test ./... -run '^$'
 ```
 
-Expected: Registry tests PASS with no race; every repository package compiles against the breaking interface.
+预期：Registry 测试通过且没有竞态；仓库中的每个包都能使用 breaking interface 成功编译。
 
-- [ ] **Step 6: Commit the final API cutover**
+- [ ] **步骤 6：提交最终 API 切换**
 
 ```bash
 git add registry/registry.go registry/types.go registry/etcd/handler.go registry/etcd/registry.go registry/etcd/discovery.go registry/etcd/discovery_test.go registry/etcd/helper.go
 git commit -m "refactor(registry): finalize instance-level client API"
 ```
 
-### Task 8: Update documentation and run the full verification matrix
+### 任务 8：更新文档并运行完整验证矩阵
 
-**Files:**
-- Modify: `registry/README.md`
-- Modify: `registry/etcd/README.md`
+**文件：**
+- 修改：`registry/README.md`
+- 修改：`registry/etcd/README.md`
 
-- [ ] **Step 1: Rewrite the public examples to use returned registration state**
+- [ ] **步骤 1：重写公开示例，使用 Register 返回的注册状态**
 
-Both READMEs must show this exact lifecycle:
+两份 README 都必须展示以下准确生命周期：
 
 ```go
 registered, err := client.Register(ctx, registry.Endpoint{
@@ -1916,21 +1929,21 @@ if err := client.Watch(ctx); err != nil {
 endpoint, err := client.GetService(ctx, registry.ServiceTarget{Service: "order-service"})
 ```
 
-Document that input `InstanceID` must be empty, UUID v7 is generated by Registry, current scope is always discovered, Color cannot be overridden, and keys contain neither a fixed namespace nor schema/API route version.
+文档必须说明：输入 `InstanceID` 必须为空；UUID v7 由 Registry 生成；当前 scope 始终参与发现；Color 不可覆盖；key 不包含固定命名空间，也不包含 schema/API 路由版本。
 
-- [ ] **Step 2: Remove all legacy API examples and terminology**
+- [ ] **步骤 2：删除所有旧 API 示例和术语**
 
-Run:
+运行：
 
 ```bash
 rg -n 'ServiceOption|WithGetOptComProj|GetServiceOption|WithGetCompany|WithGetProject|Deregister\(ctx,|Discover\(ctx, \[\]|Watch\(ctx, \[\]' registry/README.md registry/etcd/README.md
 ```
 
-Expected: no matches after editing.
+预期：修改完成后没有匹配项。
 
-- [ ] **Step 3: Run formatting, tests, race tests, and vet**
+- [ ] **步骤 3：运行格式化、测试、竞态测试和 vet**
 
-Run:
+运行：
 
 ```bash
 gofmt -w registry/*.go registry/etcd/*.go
@@ -1940,11 +1953,11 @@ go vet ./registry/...
 go test ./... -count=1
 ```
 
-Expected: every command exits 0; Registry integration tests pass against embedded etcd; the full repository remains green.
+预期：所有命令均以 0 退出；Registry 集成测试在嵌入式 etcd 上通过；整个仓库保持测试通过。
 
-- [ ] **Step 4: Inspect the final diff for forbidden legacy behavior**
+- [ ] **步骤 4：检查最终 diff 中是否残留禁止的旧行为**
 
-Run:
+运行：
 
 ```bash
 rg -n 'marshalEndpoints|unmarshalEndpoints|putEndpoints|getEndpoints|ServiceOption|GetServiceOption|currentEndpoint|endpoints\s+registry.CompanyRegistry' registry --glob '*.go'
@@ -1952,22 +1965,22 @@ git diff --check
 git status --short
 ```
 
-Expected: the legacy search has no matches, `git diff --check` exits 0, and status lists only intended Registry source/test/doc changes.
+预期：旧实现搜索没有匹配项，`git diff --check` 以 0 退出，status 只列出预期的 Registry 源码、测试和文档变更。
 
-- [ ] **Step 5: Commit documentation**
+- [ ] **步骤 5：提交文档**
 
 ```bash
 git add registry/README.md registry/etcd/README.md
 git commit -m "docs(registry): document instance-level registration"
 ```
 
-- [ ] **Step 6: Record final verification evidence**
+- [ ] **步骤 6：记录最终验证证据**
 
-Run:
+运行：
 
 ```bash
 git status --short
 git log --oneline -8
 ```
 
-Expected: clean worktree and the task commits listed in execution order.
+预期：工作区干净，任务提交按执行顺序列出。
