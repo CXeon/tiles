@@ -49,11 +49,8 @@ func (r *Registry) Deregister(ctx context.Context) error {
 	return r.handler.deregister(ctx)
 }
 
-func (r *Registry) Discover(ctx context.Context, services []string, option ...registry.ServiceOption) (registry.CompanyRegistry, error) {
-	if len(services) == 0 {
-		return nil, registry.ErrEmptyServices
-	}
-	return r.handler.discover(ctx, services, option...)
+func (r *Registry) Discover(ctx context.Context, additionalScopes ...registry.DiscoveryScope) (registry.CompanyRegistry, error) {
+	return r.handler.discover(ctx, additionalScopes)
 }
 
 func (r *Registry) Watch(ctx context.Context, services []string, option ...registry.ServiceOption) error {
