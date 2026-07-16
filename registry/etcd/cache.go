@@ -1,0 +1,138 @@
+package etcd
+
+import (
+	"sync"
+
+	"github.com/CXeon/tiles/registry"
+)
+
+type endpointCache struct {
+	mu              sync.RWMutex
+	instances       map[serviceKey]map[string]registry.Endpoint
+	loadBalancers   map[serviceKey]registry.LoadBalancer
+	newLoadBalancer func() registry.LoadBalancer
+}
+
+func newEndpointCache(factory func() registry.LoadBalancer) *endpointCache {
+	return &endpointCache{
+		instances:       make(map[serviceKey]map[string]registry.Endpoint),
+		loadBalancers:   make(map[serviceKey]registry.LoadBalancer),
+		newLoadBalancer: factory,
+	}
+}
+
+func cloneEndpoint(endpoint registry.Endpoint) registry.Endpoint {
+	cloned := endpoint
+	if endpoint.Extra != nil {
+		cloned.Extra = make(map[string]string, len(endpoint.Extra))
+		for key, value := range endpoint.Extra {
+			cloned.Extra[key] = value
+		}
+	}
+	return cloned
+}
+
+func (c *endpointCache) ensureLoadBalancerLocked(service serviceKey) registry.LoadBalancer {
+	loadBalancer := c.loadBalancers[service]
+	if loadBalancer == nil {
+		loadBalancer = c.newLoadBalancer()
+		c.loadBalancers[service] = loadBalancer
+	}
+	return loadBalancer
+}
+
+func (c *endpointCache) upsert(service serviceKey, instanceKey string, endpoint registry.Endpoint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.instances[service] == nil {
+		c.instances[service] = make(map[string]registry.Endpoint)
+	}
+	c.instances[service][instanceKey] = cloneEndpoint(endpoint)
+	c.ensureLoadBalancerLocked(service)
+}
+
+func (c *endpointCache) delete(service serviceKey, instanceKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.instances[service], instanceKey)
+	if len(c.instances[service]) == 0 {
+		delete(c.instances, service)
+		delete(c.loadBalancers, service)
+	}
+}
+
+func scopeMembership(scopes []registry.DiscoveryScope) map[[2]string]struct{} {
+	membership := make(map[[2]string]struct{}, len(scopes))
+	for _, scope := range scopes {
+		membership[[2]string{scope.Company, scope.Project}] = struct{}{}
+	}
+	return membership
+}
+
+func (c *endpointCache) replaceAndSnapshot(
+	scopes []registry.DiscoveryScope,
+	fresh map[serviceKey]map[string]registry.Endpoint,
+) registry.CompanyRegistry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	queried := scopeMembership(scopes)
+	for service := range c.instances {
+		if _, ok := queried[[2]string{service.Company, service.Project}]; ok {
+			delete(c.instances, service)
+			if _, remains := fresh[service]; !remains {
+				delete(c.loadBalancers, service)
+			}
+		}
+	}
+	for service, instances := range fresh {
+		copied := make(map[string]registry.Endpoint, len(instances))
+		for instanceKey, endpoint := range instances {
+			copied[instanceKey] = cloneEndpoint(endpoint)
+		}
+		c.instances[service] = copied
+		c.ensureLoadBalancerLocked(service)
+	}
+	return c.snapshotLocked(queried)
+}
+
+func (c *endpointCache) snapshot(scopes []registry.DiscoveryScope) registry.CompanyRegistry {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.snapshotLocked(scopeMembership(scopes))
+}
+
+func (c *endpointCache) snapshotLocked(queried map[[2]string]struct{}) registry.CompanyRegistry {
+	result := make(registry.CompanyRegistry)
+	for service, instances := range c.instances {
+		if _, ok := queried[[2]string{service.Company, service.Project}]; !ok {
+			continue
+		}
+		if result[service.Company] == nil {
+			result[service.Company] = make(registry.ProjectRegistry)
+		}
+		if result[service.Company][service.Project] == nil {
+			result[service.Company][service.Project] = make(registry.ServiceRegistry)
+		}
+		endpoints := make([]registry.Endpoint, 0, len(instances))
+		for _, endpoint := range instances {
+			endpoints = append(endpoints, cloneEndpoint(endpoint))
+		}
+		result[service.Company][service.Project][service.Service] = registry.EndpointsWithLoadBalancer{
+			Endpoints:    endpoints,
+			LoadBalancer: c.loadBalancers[service],
+		}
+	}
+	return result
+}
+
+func (c *endpointCache) endpointsFor(service serviceKey) ([]registry.Endpoint, registry.LoadBalancer) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	instances := c.instances[service]
+	endpoints := make([]registry.Endpoint, 0, len(instances))
+	for _, endpoint := range instances {
+		endpoints = append(endpoints, cloneEndpoint(endpoint))
+	}
+	return endpoints, c.loadBalancers[service]
+}
