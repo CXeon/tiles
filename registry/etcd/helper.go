@@ -70,48 +70,6 @@ func (h *handler) getEndpoints(ctx context.Context, key string) ([]registry.Endp
 	return result[key], nil
 }
 
-func (h *handler) putEndpoint(ctx context.Context, key string, endpoint registry.Endpoint) error {
-	// 从etcd查询数据检查重复
-	list, err := h.getEndpoints(ctx, key)
-	if err != nil {
-		return err
-	}
-
-	exists := false
-	for _, e := range list {
-		if e.ID() == endpoint.ID() {
-			exists = true
-			break
-		}
-	}
-
-	if !exists {
-		list = append(list, endpoint)
-
-		err = h.putEndpoints(ctx, key, list)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (h *handler) putEndpoints(ctx context.Context, key string, list []registry.Endpoint) error {
-	if list == nil {
-		list = make([]registry.Endpoint, 0)
-	}
-	str, err := h.marshalEndpointsStr(list)
-	if err != nil {
-		return err
-	}
-	_, err = h.cli.Put(ctx, key, str, clientv3.WithLease(h.leaseID))
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
 func (h *handler) createLoadBalancer() registry.LoadBalancer {
 	switch h.conf.LoadBalancerStrategy {
 	case 1:

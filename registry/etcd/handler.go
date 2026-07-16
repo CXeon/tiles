@@ -12,103 +12,21 @@ import (
 type handler struct {
 	conf            Config
 	cli             *clientv3.Client
-	lease           clientv3.Lease
-	leaseID         clientv3.LeaseID
 	currentEndpoint *registry.Endpoint // 当前服务身份信息，用于默认隔离上下文
 	endpoints       registry.CompanyRegistry
 	lock            sync.RWMutex // 保护endpoints
+	cache           *endpointCache
+
+	registrationMu sync.Mutex
+	registration   *registrationState
+	closed         bool
+	newInstanceID  instanceIDGenerator
+	newLease       leaseFactory
 
 	loadBalancer registry.LoadBalancer
 
 	// 内部管理的 context，用于控制 生命周期
-	cancelFuncKeepAlive context.CancelFunc
-	cancelFuncWatch     context.CancelFunc
-}
-
-func (h *handler) register(ctx context.Context, endpoint registry.Endpoint) error {
-	if h.currentEndpoint != nil {
-		return registry.ErrNotRegistered
-	}
-	// 1.构造etcd的key
-	key := h.getServiceEtcdKey(endpoint)
-	// 2. 创建etcd租约
-	lease := clientv3.NewLease(h.cli)
-	resp, err := lease.Grant(ctx, 10)
-	if err != nil {
-		// h.lease.Close()
-		return err
-	}
-	h.leaseID = resp.ID
-	h.lease = lease
-
-	// 3.保存到etcd
-	err = h.putEndpoint(ctx, key, endpoint)
-	if err != nil {
-		// lease.Close()
-		return err
-	}
-
-	// 4. 创建一个内部 context，用于控制 keepAlive 的生命周期
-	innerCtx, cancel := context.WithCancel(context.Background())
-	h.cancelFuncKeepAlive = cancel
-
-	// 5. 启动 keepAlive goroutine（使用内部 context）
-	go func() {
-		h.keepAlive(innerCtx)
-	}()
-
-	h.currentEndpoint = &endpoint
-
-	return nil
-}
-
-func (h *handler) keepAlive(ctx context.Context) error {
-	respChan, err := h.lease.KeepAlive(ctx, h.leaseID)
-	if err != nil {
-		return err
-	}
-	for {
-		select {
-		case _, ok := <-respChan:
-			if !ok {
-				// channel 关闭，说明 keepAlive 失败
-				return errors.New("keepAlive channel closed")
-			}
-		case <-ctx.Done():
-			// context 被取消，正常退出
-			return nil
-		}
-	}
-}
-
-func (h *handler) deregister(ctx context.Context, endpoint registry.Endpoint) error {
-
-	key := h.getServiceEtcdKey(endpoint)
-
-	list, err := h.getEndpoints(ctx, key)
-	if err != nil {
-		return err
-	}
-	if len(list) == 0 {
-		return nil
-	}
-
-	// 使用新切片代替原地修改
-	newList := make([]registry.Endpoint, 0, len(list)-1)
-	for _, e := range list {
-		if e.ID() != endpoint.ID() {
-			newList = append(newList, e)
-		}
-	}
-
-	// 保存到etcd
-	err = h.putEndpoints(ctx, key, newList)
-	if err != nil {
-		return err
-	}
-
-	return nil
-
+	cancelFuncWatch context.CancelFunc
 }
 
 func (h *handler) discover(ctx context.Context, services []string, option ...registry.ServiceOption) (registry.CompanyRegistry, error) {
@@ -228,7 +146,7 @@ func (h *handler) watch(ctx context.Context, services []string, option ...regist
 	env := h.currentEndpoint.Env
 	cluster := h.currentEndpoint.Cluster
 	protocol := h.currentEndpoint.Protocol
-	
+
 	color := h.currentEndpoint.Color
 
 	// 6. 创建watch context
@@ -394,30 +312,4 @@ func (h *handler) getService(ctx context.Context, service string, option ...regi
 		return registry.Endpoint{}, errors.New("no available endpoint")
 	}
 	return *result, nil
-}
-
-func (h *handler) close() error {
-	// 1. 先取消 keepAlive和watch goroutine
-	if h.cancelFuncKeepAlive != nil {
-		h.cancelFuncKeepAlive()
-		h.cancelFuncKeepAlive = nil
-	}
-	if h.cancelFuncWatch != nil {
-		h.cancelFuncWatch()
-		h.cancelFuncWatch = nil
-	}
-
-	// 2. 关闭 lease 和 client
-	var err error
-	if h.lease != nil {
-		err = h.lease.Close()
-	}
-	if h.cli != nil {
-		cliErr := h.cli.Close()
-		if cliErr != nil {
-			err = cliErr
-		}
-	}
-
-	return err
 }
