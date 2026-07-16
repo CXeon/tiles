@@ -132,3 +132,36 @@ func (h *handler) watchPrefix(ctx context.Context, prefix string) {
 		}
 	}
 }
+
+func normalizeServiceTarget(current registry.Endpoint, target registry.ServiceTarget) (serviceKey, error) {
+	if target.Service == "" {
+		return serviceKey{}, registry.ErrInvalidServiceTarget
+	}
+	if target.Company == "" && target.Project == "" {
+		return serviceKey{Company: current.Company, Project: current.Project, Service: target.Service}, nil
+	}
+	if target.Company == "" || target.Project == "" {
+		return serviceKey{}, registry.ErrInvalidServiceTarget
+	}
+	return serviceKey{Company: target.Company, Project: target.Project, Service: target.Service}, nil
+}
+
+func (h *handler) getService(ctx context.Context, target registry.ServiceTarget) (registry.Endpoint, error) {
+	current, err := h.registeredEndpoint()
+	if err != nil {
+		return registry.Endpoint{}, err
+	}
+	service, err := normalizeServiceTarget(current, target)
+	if err != nil {
+		return registry.Endpoint{}, err
+	}
+	endpoints, loadBalancer := h.cache.endpointsFor(service)
+	if len(endpoints) == 0 || loadBalancer == nil {
+		return registry.Endpoint{}, registry.ErrServiceNotFound
+	}
+	selected := loadBalancer.Select(endpoints)
+	if selected == nil {
+		return registry.Endpoint{}, registry.ErrServiceNotFound
+	}
+	return cloneEndpoint(*selected), nil
+}

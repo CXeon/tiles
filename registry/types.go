@@ -52,21 +52,6 @@ func (e *Endpoint) GetWeight() uint16 {
 	return e.Weight
 }
 
-type ServiceOpt struct {
-	// 跨公司/项目查询
-	// - 如果为空，则使用 CurrentEndpoint 的 Company + Project（默认同隔离）
-	// - 如果指定，则在"当前环境隔离级别"下，跨指定的 Company + Project 查询
-	ComProj map[string][]string // key=Company, value=[]Project
-}
-
-type ServiceOption func(*ServiceOpt)
-
-func WithGetOptComProj(comProj map[string][]string) ServiceOption {
-	return func(o *ServiceOpt) {
-		o.ComProj = comProj
-	}
-}
-
 type DiscoveredEndpoints struct {
 	m CompanyRegistry
 }
@@ -99,23 +84,4 @@ type ServiceTarget struct {
 	Company string
 	Project string
 	Service string
-}
-
-type GetServiceOpt struct {
-	Company string
-	Project string
-}
-
-type GetServiceOption func(*GetServiceOpt)
-
-func WithGetCompany(company string) GetServiceOption {
-	return func(o *GetServiceOpt) {
-		o.Company = company
-	}
-}
-
-func WithGetProject(project string) GetServiceOption {
-	return func(o *GetServiceOpt) {
-		o.Project = project
-	}
 }

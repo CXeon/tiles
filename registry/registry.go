@@ -16,11 +16,6 @@ var (
 	ErrInvalidDiscoveryScope     = errors.New("invalid discovery scope")
 	ErrInvalidServiceTarget      = errors.New("invalid service target")
 	ErrClientClosed              = errors.New("registry client is closed")
-	ErrEmptyService              = errors.New("service name cannot be empty")
-	ErrEmptyServices             = errors.New("services is empty")
-	ErrEmptyCompanyOrProject     = errors.New("company or project cannot be empty")
-	ErrCurrentEndpointNil        = errors.New("currentEndpoint is nil, cannot determine isolation context")
-	ErrComProjEmpty              = errors.New("ComProj cannot be empty")
 )
 
 type Client interface {

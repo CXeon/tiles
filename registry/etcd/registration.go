@@ -117,8 +117,6 @@ func (h *handler) register(ctx context.Context, input registry.Endpoint) (regist
 		lease:    lease,
 		cancel:   cancel,
 	}
-	currentEndpoint := cloneEndpoint(endpoint)
-	h.currentEndpoint = &currentEndpoint
 	go consumeKeepAlive(keepAliveContext, responses)
 	return cloneEndpoint(endpoint), nil
 }
@@ -142,7 +140,6 @@ func (h *handler) deregister(ctx context.Context) error {
 	}
 	h.releaseRegistrationLocked(state)
 	h.registration = nil
-	h.currentEndpoint = nil
 	if !transaction.Succeeded {
 		return registry.ErrRegistrationOwnershipLost
 	}
@@ -168,7 +165,6 @@ func (h *handler) close(ctx context.Context) error {
 	if h.registration != nil {
 		h.releaseRegistrationLocked(h.registration)
 		h.registration = nil
-		h.currentEndpoint = nil
 	}
 	if h.cli == nil {
 		return nil

@@ -234,3 +234,50 @@ func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T
 		return len(userEndpoints) == 0 && len(orderEndpoints) == 1
 	}, 5*time.Second, 25*time.Millisecond)
 }
+
+func TestNormalizeServiceTargetDefaultsCurrentScope(t *testing.T) {
+	current := testEndpoint("caller")
+	service, err := normalizeServiceTarget(current, registry.ServiceTarget{Service: "user"})
+	require.NoError(t, err)
+	require.Equal(t, serviceKey{Company: "acme", Project: "account", Service: "user"}, service)
+}
+
+func TestNormalizeServiceTargetRejectsIncompleteOrEmptyTarget(t *testing.T) {
+	current := testEndpoint("caller")
+	cases := []registry.ServiceTarget{
+		{},
+		{Company: "other", Service: "user"},
+		{Project: "ledger", Service: "user"},
+	}
+	for _, target := range cases {
+		_, err := normalizeServiceTarget(current, target)
+		require.ErrorIs(t, err, registry.ErrInvalidServiceTarget)
+	}
+}
+
+func TestGetServiceSelectsFromDetachedCacheSlice(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	putTestInstance(t, client.handler.cli, testEndpoint("user"), "user-id")
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+
+	selected, err := client.GetService(context.Background(), registry.ServiceTarget{Service: "user"})
+	require.NoError(t, err)
+	require.Equal(t, "user-id", selected.InstanceID)
+}
+
+func TestClosedClientRejectsDiscoveryOperations(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	require.NoError(t, client.Close(context.Background()))
+	_, err := client.Discover(context.Background())
+	require.ErrorIs(t, err, registry.ErrClientClosed)
+	require.ErrorIs(t, client.Watch(context.Background()), registry.ErrClientClosed)
+	_, err = client.GetService(context.Background(), registry.ServiceTarget{Service: "user"})
+	require.ErrorIs(t, err, registry.ErrClientClosed)
+}
+
+var _ registry.Client = (*Registry)(nil)

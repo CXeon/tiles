@@ -12,11 +12,12 @@ type Registry struct {
 	handler *handler
 }
 
+var _ registry.Client = (*Registry)(nil)
+
 func NewRegistry(conf Config) (*Registry, error) {
 
 	h := &handler{
 		conf:          conf,
-		endpoints:     make(registry.CompanyRegistry),
 		newInstanceID: generateUUID,
 		newLease:      clientv3.NewLease,
 	}
@@ -57,11 +58,8 @@ func (r *Registry) Watch(ctx context.Context, additionalScopes ...registry.Disco
 	return r.handler.watch(ctx, additionalScopes)
 }
 
-func (r *Registry) GetService(ctx context.Context, service string, option ...registry.GetServiceOption) (registry.Endpoint, error) {
-	if len(service) == 0 {
-		return registry.Endpoint{}, registry.ErrEmptyService
-	}
-	return r.handler.getService(ctx, service, option...)
+func (r *Registry) GetService(ctx context.Context, target registry.ServiceTarget) (registry.Endpoint, error) {
+	return r.handler.getService(ctx, target)
 }
 
 func (r *Registry) Close(ctx context.Context) error {
