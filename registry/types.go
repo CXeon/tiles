@@ -7,13 +7,13 @@ import (
 type ProtocolType string
 
 const (
-	ProtocolTypeHttp  = "http"
+	ProtocolTypeHttp = "http"
 )
 
 func (p ProtocolType) Validate() error {
 	switch p {
 	case ProtocolTypeHttp:
-	return nil
+		return nil
 	}
 	return fmt.Errorf("protocol type %s is not supported", p)
 }
@@ -87,6 +87,19 @@ type ProjectRegistry map[string]ServiceRegistry
 // CompanyRegistry 表示所有公司的服务注册信息（服务发现的返回结果）
 // key=公司名, value=该公司的项目注册表
 type CompanyRegistry map[string]ProjectRegistry
+
+// DiscoveryScope 表示追加发现的公司和项目作用域。
+type DiscoveryScope struct {
+	Company string
+	Project string
+}
+
+// ServiceTarget 表示需要从缓存中选择的逻辑服务。
+type ServiceTarget struct {
+	Company string
+	Project string
+	Service string
+}
 
 type GetServiceOpt struct {
 	Company string
