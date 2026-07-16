@@ -3,10 +3,12 @@ package etcd
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/CXeon/tiles/registry"
 	"github.com/bytedance/sonic"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -143,4 +145,92 @@ func TestDiscoverReturnsDetachedMapSliceAndExtra(t *testing.T) {
 	})
 	require.Len(t, cached, 1)
 	require.Equal(t, "a", cached[0].Extra["zone"])
+}
+
+func TestApplyWatchEventUpsertsOneInstanceAndDeletesByKey(t *testing.T) {
+	handler := &handler{cache: newEndpointCache(func() registry.LoadBalancer {
+		return registry.NewRoundRobinBalancer()
+	})}
+	endpoint := testEndpoint("user")
+	endpoint.InstanceID = "one"
+	key, err := buildInstanceKey(endpoint)
+	require.NoError(t, err)
+	value, err := sonic.Marshal(endpoint)
+	require.NoError(t, err)
+
+	err = handler.applyWatchEvent(&clientv3.Event{
+		Type: clientv3.EventTypePut,
+		Kv:   &mvccpb.KeyValue{Key: []byte(key), Value: value},
+	})
+	require.NoError(t, err)
+	endpoints, _ := handler.cache.endpointsFor(serviceKey{Company: "acme", Project: "account", Service: "user"})
+	require.Len(t, endpoints, 1)
+
+	err = handler.applyWatchEvent(&clientv3.Event{
+		Type: clientv3.EventTypeDelete,
+		Kv:   &mvccpb.KeyValue{Key: []byte(key)},
+	})
+	require.NoError(t, err)
+	endpoints, _ = handler.cache.endpointsFor(serviceKey{Company: "acme", Project: "account", Service: "user"})
+	require.Empty(t, endpoints)
+}
+
+func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, client.Watch(context.Background()))
+
+	user := testEndpoint("user")
+	user.InstanceID = "user-id"
+	order := testEndpoint("order")
+	order.InstanceID = "order-id"
+	userKey, err := buildInstanceKey(user)
+	require.NoError(t, err)
+	orderKey, err := buildInstanceKey(order)
+	require.NoError(t, err)
+	userValue, err := sonic.Marshal(user)
+	require.NoError(t, err)
+	orderValue, err := sonic.Marshal(order)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		if _, putErr := client.handler.cli.Put(context.Background(), userKey, string(userValue)); putErr != nil {
+			return false
+		}
+		if _, putErr := client.handler.cli.Put(context.Background(), orderKey, string(orderValue)); putErr != nil {
+			return false
+		}
+		userEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+			Company: "acme", Project: "account", Service: "user",
+		})
+		orderEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+			Company: "acme", Project: "account", Service: "order",
+		})
+		return len(userEndpoints) == 1 && len(orderEndpoints) == 1
+	}, 5*time.Second, 50*time.Millisecond)
+
+	wrongColor := testEndpoint("hidden")
+	wrongColor.Color = "blue"
+	putTestInstance(t, client.handler.cli, wrongColor, "hidden-id")
+	require.Never(t, func() bool {
+		hidden, _ := client.handler.cache.endpointsFor(serviceKey{
+			Company: "acme", Project: "account", Service: "hidden",
+		})
+		return len(hidden) != 0
+	}, 500*time.Millisecond, 25*time.Millisecond)
+
+	_, err = client.handler.cli.Delete(context.Background(), userKey)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		userEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+			Company: "acme", Project: "account", Service: "user",
+		})
+		orderEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+			Company: "acme", Project: "account", Service: "order",
+		})
+		return len(userEndpoints) == 0 && len(orderEndpoints) == 1
+	}, 5*time.Second, 25*time.Millisecond)
 }

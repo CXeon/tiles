@@ -78,3 +78,57 @@ func (h *handler) discover(ctx context.Context, additional []registry.DiscoveryS
 	}
 	return h.cache.replaceAndSnapshot(scopes, fresh), nil
 }
+
+func (h *handler) applyWatchEvent(event *clientv3.Event) error {
+	service, _, err := parseInstanceKey(string(event.Kv.Key))
+	if err != nil {
+		return err
+	}
+	switch event.Type {
+	case clientv3.EventTypePut:
+		var endpoint registry.Endpoint
+		if err := sonic.Unmarshal(event.Kv.Value, &endpoint); err != nil {
+			return err
+		}
+		h.cache.upsert(service, string(event.Kv.Key), endpoint)
+	case clientv3.EventTypeDelete:
+		h.cache.delete(service, string(event.Kv.Key))
+	}
+	return nil
+}
+
+func (h *handler) watch(ctx context.Context, additional []registry.DiscoveryScope) error {
+	current, err := h.registeredEndpoint()
+	if err != nil {
+		return err
+	}
+	scopes, err := normalizeScopes(current, additional)
+	if err != nil {
+		return err
+	}
+	watchContext, cancel := context.WithCancel(context.Background())
+	h.cancelFuncWatch = cancel
+	for _, scope := range scopes {
+		prefix, err := buildProjectPrefix(current, scope)
+		if err != nil {
+			cancel()
+			return err
+		}
+		go h.watchPrefix(watchContext, prefix)
+	}
+	return nil
+}
+
+func (h *handler) watchPrefix(ctx context.Context, prefix string) {
+	responses := h.cli.Watch(ctx, prefix, clientv3.WithPrefix())
+	for response := range responses {
+		if response.Err() != nil {
+			return
+		}
+		for _, event := range response.Events {
+			if err := h.applyWatchEvent(event); err != nil {
+				return
+			}
+		}
+	}
+}

@@ -53,11 +53,8 @@ func (r *Registry) Discover(ctx context.Context, additionalScopes ...registry.Di
 	return r.handler.discover(ctx, additionalScopes)
 }
 
-func (r *Registry) Watch(ctx context.Context, services []string, option ...registry.ServiceOption) error {
-	if len(services) == 0 {
-		return registry.ErrEmptyServices
-	}
-	return r.handler.watch(ctx, services, option...)
+func (r *Registry) Watch(ctx context.Context, additionalScopes ...registry.DiscoveryScope) error {
+	return r.handler.watch(ctx, additionalScopes)
 }
 
 func (r *Registry) GetService(ctx context.Context, service string, option ...registry.GetServiceOption) (registry.Endpoint, error) {
