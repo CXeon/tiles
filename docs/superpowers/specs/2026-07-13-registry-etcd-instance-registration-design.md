@@ -263,7 +263,9 @@ type serviceKey struct {
 }
 ```
 
-env、cluster、protocol、color 由当前 Client 的隔离上下文固定；`instanceKey` 使用完整、规范化的 etcd key 字符串。
+env、cluster、protocol、color 由当前 Client 的当前注册生命周期隔离上下文固定；`instanceKey` 使用完整、规范化的 etcd key 字符串。
+
+缓存同时绑定内部注册代次。每次成功 Register 都创建新代次并重置缓存；Deregister 和 Close 使当前代次失效。Discover、Watch 和 GetService 只能读写其启动时所属的代次，因此旧 Discover 的延迟响应或旧 Watch 的后续事件不能进入新的 Env、Cluster、Protocol、Color 隔离上下文。
 
 现有 `CompanyRegistry` 不再作为 Handler 的内部缓存形态。它是从上述规范缓存快照生成的对外发现结果视图；负载均衡输入同样从快照生成。
 
@@ -325,6 +327,7 @@ ErrClientClosed
 12. Watch 的 PUT/DELETE 分别只增删一个实例，并且 Delete 不依赖 event value。
 13. ServiceTarget 默认当前 company/project，并拒绝不完整的跨项目目标。
 14. 缓存和 Discover 返回值不暴露内部可变集合。
+15. Deregister 后以不同隔离上下文重新 Register 时不返回旧缓存，旧 Watch 事件也不能写入新注册代次。
 
 需要优先使用可重复的 etcd 集成测试验证 lease 与事务行为；纯 helper、归一化和缓存逻辑使用单元测试。
 

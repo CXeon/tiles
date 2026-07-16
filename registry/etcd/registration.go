@@ -17,11 +17,12 @@ const (
 )
 
 type registrationState struct {
-	endpoint registry.Endpoint
-	key      string
-	leaseID  clientv3.LeaseID
-	lease    clientv3.Lease
-	cancel   context.CancelFunc
+	endpoint   registry.Endpoint
+	key        string
+	leaseID    clientv3.LeaseID
+	lease      clientv3.Lease
+	cancel     context.CancelFunc
+	generation uint64
 }
 
 type instanceIDGenerator func() (string, error)
@@ -110,12 +111,16 @@ func (h *handler) register(ctx context.Context, input registry.Endpoint) (regist
 		releaseLease(lease, grant.ID)
 		return registry.Endpoint{}, err
 	}
+	h.nextGeneration++
+	generation := h.nextGeneration
+	h.cache.reset(generation)
 	h.registration = &registrationState{
-		endpoint: cloneEndpoint(endpoint),
-		key:      key,
-		leaseID:  grant.ID,
-		lease:    lease,
-		cancel:   cancel,
+		endpoint:   cloneEndpoint(endpoint),
+		key:        key,
+		leaseID:    grant.ID,
+		lease:      lease,
+		cancel:     cancel,
+		generation: generation,
 	}
 	go consumeKeepAlive(keepAliveContext, responses)
 	return cloneEndpoint(endpoint), nil
@@ -140,6 +145,7 @@ func (h *handler) deregister(ctx context.Context) error {
 	}
 	h.releaseRegistrationLocked(state)
 	h.registration = nil
+	h.cache.reset(0)
 	if !transaction.Succeeded {
 		return registry.ErrRegistrationOwnershipLost
 	}
@@ -166,6 +172,7 @@ func (h *handler) close(ctx context.Context) error {
 		h.releaseRegistrationLocked(h.registration)
 		h.registration = nil
 	}
+	h.cache.reset(0)
 	if h.cli == nil {
 		return nil
 	}

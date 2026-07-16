@@ -8,6 +8,7 @@ import (
 
 type endpointCache struct {
 	mu              sync.RWMutex
+	generation      uint64
 	instances       map[serviceKey]map[string]registry.Endpoint
 	loadBalancers   map[serviceKey]registry.LoadBalancer
 	newLoadBalancer func() registry.LoadBalancer
@@ -19,6 +20,14 @@ func newEndpointCache(factory func() registry.LoadBalancer) *endpointCache {
 		loadBalancers:   make(map[serviceKey]registry.LoadBalancer),
 		newLoadBalancer: factory,
 	}
+}
+
+func (c *endpointCache) reset(generation uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation = generation
+	c.instances = make(map[serviceKey]map[string]registry.Endpoint)
+	c.loadBalancers = make(map[serviceKey]registry.LoadBalancer)
 }
 
 func cloneEndpoint(endpoint registry.Endpoint) registry.Endpoint {
@@ -41,9 +50,17 @@ func (c *endpointCache) ensureLoadBalancerLocked(service serviceKey) registry.Lo
 	return loadBalancer
 }
 
-func (c *endpointCache) upsert(service serviceKey, instanceKey string, endpoint registry.Endpoint) {
+func (c *endpointCache) upsert(
+	generation uint64,
+	service serviceKey,
+	instanceKey string,
+	endpoint registry.Endpoint,
+) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if generation != c.generation {
+		return
+	}
 	if c.instances[service] == nil {
 		c.instances[service] = make(map[string]registry.Endpoint)
 	}
@@ -51,9 +68,12 @@ func (c *endpointCache) upsert(service serviceKey, instanceKey string, endpoint 
 	c.ensureLoadBalancerLocked(service)
 }
 
-func (c *endpointCache) delete(service serviceKey, instanceKey string) {
+func (c *endpointCache) delete(generation uint64, service serviceKey, instanceKey string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if generation != c.generation {
+		return
+	}
 	delete(c.instances[service], instanceKey)
 	if len(c.instances[service]) == 0 {
 		delete(c.instances, service)
@@ -70,11 +90,15 @@ func scopeMembership(scopes []registry.DiscoveryScope) map[[2]string]struct{} {
 }
 
 func (c *endpointCache) replaceAndSnapshot(
+	generation uint64,
 	scopes []registry.DiscoveryScope,
 	fresh map[serviceKey]map[string]registry.Endpoint,
-) registry.CompanyRegistry {
+) (registry.CompanyRegistry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if generation != c.generation {
+		return nil, false
+	}
 
 	queried := scopeMembership(scopes)
 	for service := range c.instances {
@@ -93,13 +117,19 @@ func (c *endpointCache) replaceAndSnapshot(
 		c.instances[service] = copied
 		c.ensureLoadBalancerLocked(service)
 	}
-	return c.snapshotLocked(queried)
+	return c.snapshotLocked(queried), true
 }
 
-func (c *endpointCache) snapshot(scopes []registry.DiscoveryScope) registry.CompanyRegistry {
+func (c *endpointCache) snapshot(
+	generation uint64,
+	scopes []registry.DiscoveryScope,
+) (registry.CompanyRegistry, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.snapshotLocked(scopeMembership(scopes))
+	if generation != c.generation {
+		return nil, false
+	}
+	return c.snapshotLocked(scopeMembership(scopes)), true
 }
 
 func (c *endpointCache) snapshotLocked(queried map[[2]string]struct{}) registry.CompanyRegistry {
@@ -126,9 +156,15 @@ func (c *endpointCache) snapshotLocked(queried map[[2]string]struct{}) registry.
 	return result
 }
 
-func (c *endpointCache) endpointsFor(service serviceKey) ([]registry.Endpoint, registry.LoadBalancer) {
+func (c *endpointCache) endpointsFor(
+	generation uint64,
+	service serviceKey,
+) ([]registry.Endpoint, registry.LoadBalancer) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if generation != c.generation {
+		return nil, nil
+	}
 	instances := c.instances[service]
 	endpoints := make([]registry.Endpoint, 0, len(instances))
 	for _, endpoint := range instances {

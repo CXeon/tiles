@@ -26,6 +26,8 @@ type Client interface {
 5. `Deregister` 注销当前 Client 自己注册的实例。
 6. `Close` 停止后台任务并释放 etcd 资源。
 
+同一 Client 在 Deregister 后可以重新 Register。每次成功注册都会建立新的内部缓存代次；旧发现结果和旧 Watch 事件不会进入新的 Env、Cluster、Protocol、Color 隔离上下文。
+
 ## Endpoint
 
 ```go
@@ -96,7 +98,7 @@ type EndpointsWithLoadBalancer struct {
 }
 ```
 
-`CompanyRegistry` 是进程内规范缓存生成的对外快照。返回的 map、slice 和 `Endpoint.Extra` 不与内部缓存共享，调用方修改结果不会污染缓存。
+`CompanyRegistry` 是进程内规范缓存生成的对外快照。缓存绑定当前注册代次；返回的 map、slice 和 `Endpoint.Extra` 不与内部缓存共享，调用方修改结果不会污染缓存。
 
 ## 快速开始
 

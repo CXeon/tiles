@@ -29,20 +29,20 @@ func normalizeScopes(current registry.Endpoint, additional []registry.DiscoveryS
 	return scopes, nil
 }
 
-func (h *handler) registeredEndpoint() (registry.Endpoint, error) {
+func (h *handler) registeredEndpoint() (registry.Endpoint, uint64, error) {
 	h.registrationMu.Lock()
 	defer h.registrationMu.Unlock()
 	if h.closed {
-		return registry.Endpoint{}, registry.ErrClientClosed
+		return registry.Endpoint{}, 0, registry.ErrClientClosed
 	}
 	if h.registration == nil {
-		return registry.Endpoint{}, registry.ErrNotRegistered
+		return registry.Endpoint{}, 0, registry.ErrNotRegistered
 	}
-	return cloneEndpoint(h.registration.endpoint), nil
+	return cloneEndpoint(h.registration.endpoint), h.registration.generation, nil
 }
 
 func (h *handler) discover(ctx context.Context, additional []registry.DiscoveryScope) (registry.CompanyRegistry, error) {
-	current, err := h.registeredEndpoint()
+	current, generation, err := h.registeredEndpoint()
 	if err != nil {
 		return nil, err
 	}
@@ -76,10 +76,14 @@ func (h *handler) discover(ctx context.Context, additional []registry.DiscoveryS
 			fresh[service][string(kv.Key)] = endpoint
 		}
 	}
-	return h.cache.replaceAndSnapshot(scopes, fresh), nil
+	snapshot, currentGeneration := h.cache.replaceAndSnapshot(generation, scopes, fresh)
+	if !currentGeneration {
+		return nil, registry.ErrNotRegistered
+	}
+	return snapshot, nil
 }
 
-func (h *handler) applyWatchEvent(event *clientv3.Event) error {
+func (h *handler) applyWatchEvent(generation uint64, event *clientv3.Event) error {
 	service, _, err := parseInstanceKey(string(event.Kv.Key))
 	if err != nil {
 		return err
@@ -90,15 +94,15 @@ func (h *handler) applyWatchEvent(event *clientv3.Event) error {
 		if err := sonic.Unmarshal(event.Kv.Value, &endpoint); err != nil {
 			return err
 		}
-		h.cache.upsert(service, string(event.Kv.Key), endpoint)
+		h.cache.upsert(generation, service, string(event.Kv.Key), endpoint)
 	case clientv3.EventTypeDelete:
-		h.cache.delete(service, string(event.Kv.Key))
+		h.cache.delete(generation, service, string(event.Kv.Key))
 	}
 	return nil
 }
 
 func (h *handler) watch(ctx context.Context, additional []registry.DiscoveryScope) error {
-	current, err := h.registeredEndpoint()
+	current, generation, err := h.registeredEndpoint()
 	if err != nil {
 		return err
 	}
@@ -114,19 +118,19 @@ func (h *handler) watch(ctx context.Context, additional []registry.DiscoveryScop
 			cancel()
 			return err
 		}
-		go h.watchPrefix(watchContext, prefix)
+		go h.watchPrefix(watchContext, generation, prefix)
 	}
 	return nil
 }
 
-func (h *handler) watchPrefix(ctx context.Context, prefix string) {
+func (h *handler) watchPrefix(ctx context.Context, generation uint64, prefix string) {
 	responses := h.cli.Watch(ctx, prefix, clientv3.WithPrefix())
 	for response := range responses {
 		if response.Err() != nil {
 			return
 		}
 		for _, event := range response.Events {
-			if err := h.applyWatchEvent(event); err != nil {
+			if err := h.applyWatchEvent(generation, event); err != nil {
 				return
 			}
 		}
@@ -147,7 +151,7 @@ func normalizeServiceTarget(current registry.Endpoint, target registry.ServiceTa
 }
 
 func (h *handler) getService(ctx context.Context, target registry.ServiceTarget) (registry.Endpoint, error) {
-	current, err := h.registeredEndpoint()
+	current, generation, err := h.registeredEndpoint()
 	if err != nil {
 		return registry.Endpoint{}, err
 	}
@@ -155,7 +159,7 @@ func (h *handler) getService(ctx context.Context, target registry.ServiceTarget)
 	if err != nil {
 		return registry.Endpoint{}, err
 	}
-	endpoints, loadBalancer := h.cache.endpointsFor(service)
+	endpoints, loadBalancer := h.cache.endpointsFor(generation, service)
 	if len(endpoints) == 0 || loadBalancer == nil {
 		return registry.Endpoint{}, registry.ErrServiceNotFound
 	}

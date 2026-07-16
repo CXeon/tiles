@@ -68,6 +68,14 @@ func newTestRegistry(t *testing.T, endpoints []string) *Registry {
 	return client
 }
 
+func currentGeneration(t *testing.T, client *Registry) uint64 {
+	t.Helper()
+	client.handler.registrationMu.Lock()
+	defer client.handler.registrationMu.Unlock()
+	require.NotNil(t, client.handler.registration)
+	return client.handler.registration.generation
+}
+
 func testEndpoint(service string) registry.Endpoint {
 	return registry.Endpoint{
 		Env:      "prod",

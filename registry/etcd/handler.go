@@ -15,6 +15,7 @@ type handler struct {
 
 	registrationMu sync.Mutex
 	registration   *registrationState
+	nextGeneration uint64
 	closed         bool
 	newInstanceID  instanceIDGenerator
 	newLease       leaseFactory

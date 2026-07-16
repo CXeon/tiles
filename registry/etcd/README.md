@@ -82,6 +82,7 @@ defer client.Deregister(ctx)
 - 删除前比较 key 当前绑定的 lease 是否仍为本 Client 的 lease。
 - key 已不存在或已被其他 lease 接管时，不删除当前 key，并返回 `registry.ErrRegistrationOwnershipLost`。
 - etcd 请求因 context 或网络错误无法确定结果时保留注册状态和 KeepAlive，调用方可以重试。
+- Deregister 后允许重新 Register；新注册会创建新的缓存代次，旧代次的发现结果和 Watch 事件会被丢弃。
 
 ## 服务发现
 
@@ -150,7 +151,8 @@ map[serviceKey]map[instanceKey]registry.Endpoint
 
 - `serviceKey` 包含 Company、Project、Service。
 - `instanceKey` 是完整、规范化的 etcd key。
-- Env、Cluster、Protocol、Color 固定在当前 Client 的注册上下文中。
+- Env、Cluster、Protocol、Color 固定在当前 Client 的当前注册代次中。
+- 每次成功 Register 都重置并切换缓存代次；Deregister 和 Close 使当前代次失效，异步返回的旧 Discover/Watch 更新不能污染新代次。
 - `CompanyRegistry` 只是由缓存生成的返回快照，不作为内部规范状态。
 - 返回值会复制 map、slice 和 `Endpoint.Extra`，调用方不能修改内部缓存。
 

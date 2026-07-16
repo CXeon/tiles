@@ -118,7 +118,7 @@ func TestDiscoverFailureLeavesAllCachedScopesUnchanged(t *testing.T) {
 		Project: "ledger",
 	})
 	require.Error(t, err)
-	cached, _ := client.handler.cache.endpointsFor(serviceKey{
+	cached, _ := client.handler.cache.endpointsFor(currentGeneration(t, client), serviceKey{
 		Company: "acme",
 		Project: "account",
 		Service: "user",
@@ -138,7 +138,7 @@ func TestDiscoverReturnsDetachedMapSliceAndExtra(t *testing.T) {
 
 	result["acme"]["account"]["user"].Endpoints[0].Extra["zone"] = "mutated"
 	delete(result["acme"]["account"], "user")
-	cached, _ := client.handler.cache.endpointsFor(serviceKey{
+	cached, _ := client.handler.cache.endpointsFor(currentGeneration(t, client), serviceKey{
 		Company: "acme",
 		Project: "account",
 		Service: "user",
@@ -151,6 +151,8 @@ func TestApplyWatchEventUpsertsOneInstanceAndDeletesByKey(t *testing.T) {
 	handler := &handler{cache: newEndpointCache(func() registry.LoadBalancer {
 		return registry.NewRoundRobinBalancer()
 	})}
+	const generation = 1
+	handler.cache.reset(generation)
 	endpoint := testEndpoint("user")
 	endpoint.InstanceID = "one"
 	key, err := buildInstanceKey(endpoint)
@@ -158,20 +160,20 @@ func TestApplyWatchEventUpsertsOneInstanceAndDeletesByKey(t *testing.T) {
 	value, err := sonic.Marshal(endpoint)
 	require.NoError(t, err)
 
-	err = handler.applyWatchEvent(&clientv3.Event{
+	err = handler.applyWatchEvent(generation, &clientv3.Event{
 		Type: clientv3.EventTypePut,
 		Kv:   &mvccpb.KeyValue{Key: []byte(key), Value: value},
 	})
 	require.NoError(t, err)
-	endpoints, _ := handler.cache.endpointsFor(serviceKey{Company: "acme", Project: "account", Service: "user"})
+	endpoints, _ := handler.cache.endpointsFor(generation, serviceKey{Company: "acme", Project: "account", Service: "user"})
 	require.Len(t, endpoints, 1)
 
-	err = handler.applyWatchEvent(&clientv3.Event{
+	err = handler.applyWatchEvent(generation, &clientv3.Event{
 		Type: clientv3.EventTypeDelete,
 		Kv:   &mvccpb.KeyValue{Key: []byte(key)},
 	})
 	require.NoError(t, err)
-	endpoints, _ = handler.cache.endpointsFor(serviceKey{Company: "acme", Project: "account", Service: "user"})
+	endpoints, _ = handler.cache.endpointsFor(generation, serviceKey{Company: "acme", Project: "account", Service: "user"})
 	require.Empty(t, endpoints)
 }
 
@@ -203,10 +205,11 @@ func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T
 		if _, putErr := client.handler.cli.Put(context.Background(), orderKey, string(orderValue)); putErr != nil {
 			return false
 		}
-		userEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+		generation := currentGeneration(t, client)
+		userEndpoints, _ := client.handler.cache.endpointsFor(generation, serviceKey{
 			Company: "acme", Project: "account", Service: "user",
 		})
-		orderEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+		orderEndpoints, _ := client.handler.cache.endpointsFor(generation, serviceKey{
 			Company: "acme", Project: "account", Service: "order",
 		})
 		return len(userEndpoints) == 1 && len(orderEndpoints) == 1
@@ -216,7 +219,7 @@ func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T
 	wrongColor.Color = "blue"
 	putTestInstance(t, client.handler.cli, wrongColor, "hidden-id")
 	require.Never(t, func() bool {
-		hidden, _ := client.handler.cache.endpointsFor(serviceKey{
+		hidden, _ := client.handler.cache.endpointsFor(currentGeneration(t, client), serviceKey{
 			Company: "acme", Project: "account", Service: "hidden",
 		})
 		return len(hidden) != 0
@@ -225,10 +228,11 @@ func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T
 	_, err = client.handler.cli.Delete(context.Background(), userKey)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		userEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+		generation := currentGeneration(t, client)
+		userEndpoints, _ := client.handler.cache.endpointsFor(generation, serviceKey{
 			Company: "acme", Project: "account", Service: "user",
 		})
-		orderEndpoints, _ := client.handler.cache.endpointsFor(serviceKey{
+		orderEndpoints, _ := client.handler.cache.endpointsFor(generation, serviceKey{
 			Company: "acme", Project: "account", Service: "order",
 		})
 		return len(userEndpoints) == 0 && len(orderEndpoints) == 1
@@ -267,6 +271,60 @@ func TestGetServiceSelectsFromDetachedCacheSlice(t *testing.T) {
 	selected, err := client.GetService(context.Background(), registry.ServiceTarget{Service: "user"})
 	require.NoError(t, err)
 	require.Equal(t, "user-id", selected.InstanceID)
+}
+
+func TestReregisterWithDifferentColorClearsPreviousDiscoveryCache(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	putTestInstance(t, client.handler.cli, testEndpoint("user"), "clear-user")
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+	_, err = client.GetService(context.Background(), registry.ServiceTarget{Service: "user"})
+	require.NoError(t, err)
+
+	require.NoError(t, client.Deregister(context.Background()))
+	blue := testEndpoint("caller")
+	blue.Color = "blue"
+	_, err = client.Register(context.Background(), blue)
+	require.NoError(t, err)
+
+	_, err = client.GetService(context.Background(), registry.ServiceTarget{Service: "user"})
+	require.ErrorIs(t, err, registry.ErrServiceNotFound)
+}
+
+func TestOldWatchCannotPopulateCacheAfterReregisterWithDifferentColor(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	require.NoError(t, client.Watch(context.Background()))
+
+	ready := testEndpoint("ready")
+	readyKey := putTestInstance(t, client.handler.cli, ready, "ready-id")
+	require.Eventually(t, func() bool {
+		cached, _ := client.handler.cache.endpointsFor(currentGeneration(t, client), serviceKey{
+			Company: "acme", Project: "account", Service: "ready",
+		})
+		return len(cached) == 1
+	}, 5*time.Second, 25*time.Millisecond)
+
+	require.NoError(t, client.Deregister(context.Background()))
+	blue := testEndpoint("caller")
+	blue.Color = "blue"
+	_, err = client.Register(context.Background(), blue)
+	require.NoError(t, err)
+
+	oldColor := testEndpoint("user")
+	putTestInstance(t, client.handler.cli, oldColor, "clear-user")
+	require.Never(t, func() bool {
+		_, getErr := client.GetService(context.Background(), registry.ServiceTarget{Service: "user"})
+		return getErr == nil
+	}, 500*time.Millisecond, 25*time.Millisecond)
+
+	_, err = client.handler.cli.Delete(context.Background(), readyKey)
+	require.NoError(t, err)
 }
 
 func TestClosedClientRejectsDiscoveryOperations(t *testing.T) {
