@@ -2,7 +2,7 @@
 
 > **供执行计划的智能体使用：** 必须使用 `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans`，逐项执行本计划。每个步骤使用复选框（`- [ ]`）跟踪状态。
 
-**目标：** 将服务级 etcd 列表替换为“每个由 Registry 生成 UUID v7 的实例对应一个独立租约 KV”，并围绕该模型更新注册、发现、监听、缓存和实例选择 API。
+**目标：** 将服务级 etcd 列表替换为“每个由 Registry 生成随机 UUID v4 的实例对应一个独立租约 KV”，并围绕该模型更新注册、发现、监听、缓存和实例选择 API。
 
 **架构：** etcd 是注册数据源；key 采用 `{env}/{cluster}/{company}/{project}/{protocol}/{color}/{service}/instances/{instanceID}`，value 是单个 `Endpoint` JSON。将 key 解析、进程内规范缓存、注册生命周期以及发现/监听拆分到职责单一的文件中；`CompanyRegistry` 仅作为从规范实例 map 派生出的快照视图对外暴露。
 
@@ -35,7 +35,7 @@
 | 1. 测试基座 | 嵌入式 etcd 和共享测试夹具 | 是否接受新增 `go.etcd.io/etcd/server/v3` 测试依赖 |
 | 2. 契约与 key | 新公开类型、错误和规范 key helper | key 层级、路径转义、旧 option 的阶段性保留 |
 | 3. 规范缓存 | `map[serviceKey]map[instanceKey]Endpoint` | 快照是否深拷贝、scope 替换是否清理陈旧数据、负载均衡器是否延续 |
-| 4. 注册生命周期 | UUID v7、独立 lease、原子注册和安全注销 | InstanceID 所有权、失败清理、lease 所有权事务、关闭语义 |
+| 4. 注册生命周期 | UUID v4、独立 lease、原子注册和安全注销 | InstanceID 所有权、失败清理、lease 所有权事务、关闭语义 |
 | 5. Discover | 当前项目和追加 scope 的项目级前缀查询 | 当前 scope 必含、去重、Color 隔离、失败时缓存不变 |
 | 6. Watch | 单 Endpoint PUT 和按 key DELETE | 项目级 `WithPrefix`、DELETE 不依赖 value、风险 2/3 不越界 |
 | 7. API 切换 | ServiceTarget、GetService 和旧实现清理 | breaking change 是否完整、缓存 slice 是否与负载均衡输入隔离 |
@@ -241,7 +241,7 @@ func TestBuildPrefixesEndWithSlash(t *testing.T) {
 
 func TestBuildInstanceKeyRejectsMissingRequiredField(t *testing.T) {
     endpoint := testEndpoint("user")
-    endpoint.InstanceID = "019f5a56-7b1c-7c6e-8d3f-2a4b5c6d7e8f"
+    endpoint.InstanceID = "550e8400-e29b-41d4-a716-446655440000"
     endpoint.Cluster = ""
 
     _, err := buildInstanceKey(endpoint)
@@ -714,7 +714,7 @@ git commit -m "feat(registry): add instance-keyed discovery cache"
 在 `registry/etcd/registration_test.go` 中编写表驱动测试，精确覆盖以下场景：
 
 ```go
-func TestRegisterGeneratesUUIDV7AndStoresOneEndpoint(t *testing.T) {
+func TestRegisterGeneratesUUIDV4AndStoresOneEndpoint(t *testing.T) {
     endpoints := startEmbeddedEtcd(t)
     client, err := NewRegistry(Config{Endpoints: endpoints, DialTimeout: 5 * time.Second})
     require.NoError(t, err)
@@ -724,7 +724,7 @@ func TestRegisterGeneratesUUIDV7AndStoresOneEndpoint(t *testing.T) {
     require.NoError(t, err)
     parsed, err := uuid.Parse(registered.InstanceID)
     require.NoError(t, err)
-    require.Equal(t, uuid.Version(7), parsed.Version())
+    require.Equal(t, uuid.Version(4), parsed.Version())
 
     key, err := buildInstanceKey(registered)
     require.NoError(t, err)
@@ -757,7 +757,7 @@ func TestRegisterRejectsRepeatedClientAndGeneratedIDConflict(t *testing.T) {
     require.NoError(t, err)
     second, err := NewRegistry(Config{Endpoints: endpoints, DialTimeout: 5 * time.Second})
     require.NoError(t, err)
-    fixed := "019f5a56-7b1c-7c6e-8d3f-2a4b5c6d7e8f"
+    fixed := "550e8400-e29b-41d4-a716-446655440000"
     first.handler.newInstanceID = func() (string, error) { return fixed, nil }
     second.handler.newInstanceID = func() (string, error) { return fixed, nil }
 
@@ -816,7 +816,7 @@ func TestConcurrentRegistrationsWithSameGeneratedIDHaveOneWinner(t *testing.T) {
     endpoints := startEmbeddedEtcd(t)
     first := newTestRegistry(t, endpoints)
     second := newTestRegistry(t, endpoints)
-    fixed := "019f5a56-7b1c-7c6e-8d3f-2a4b5c6d7e8f"
+    fixed := "550e8400-e29b-41d4-a716-446655440000"
     first.handler.newInstanceID = func() (string, error) { return fixed, nil }
     second.handler.newInstanceID = func() (string, error) { return fixed, nil }
     start := make(chan struct{})
@@ -921,7 +921,7 @@ func TestDeregisterPreservesReplacementOwnedByAnotherLease(t *testing.T) {
     endpoints := startEmbeddedEtcd(t)
     first := newTestRegistry(t, endpoints)
     second := newTestRegistry(t, endpoints)
-    fixed := "019f5a56-7b1c-7c6e-8d3f-2a4b5c6d7e8f"
+    fixed := "550e8400-e29b-41d4-a716-446655440000"
     first.handler.newInstanceID = func() (string, error) { return fixed, nil }
     second.handler.newInstanceID = func() (string, error) { return fixed, nil }
     registered, err := first.Register(context.Background(), testEndpoint("user"))
@@ -1045,8 +1045,8 @@ type registrationState struct {
 type instanceIDGenerator func() (string, error)
 type leaseFactory func(*clientv3.Client) clientv3.Lease
 
-func generateUUIDv7() (string, error) {
-    id, err := uuid.NewV7()
+func generateUUID() (string, error) {
+    id, err := uuid.NewRandom()
     if err != nil {
         return "", err
     }
@@ -1070,7 +1070,7 @@ cache          *endpointCache
 ```go
 h := &handler{
     conf:          conf,
-    newInstanceID: generateUUIDv7,
+    newInstanceID: generateUUID,
     newLease:      clientv3.NewLease,
 }
 h.cache = newEndpointCache(h.createLoadBalancer)
@@ -1929,7 +1929,7 @@ if err := client.Watch(ctx); err != nil {
 endpoint, err := client.GetService(ctx, registry.ServiceTarget{Service: "order-service"})
 ```
 
-文档必须说明：输入 `InstanceID` 必须为空；UUID v7 由 Registry 生成；当前 scope 始终参与发现；Color 不可覆盖；key 不包含固定命名空间，也不包含 schema/API 路由版本。
+文档必须说明：输入 `InstanceID` 必须为空；随机 UUID v4 由 Registry 生成；当前 scope 始终参与发现；Color 不可覆盖；key 不包含固定命名空间，也不包含 schema/API 路由版本。
 
 - [ ] **步骤 2：删除所有旧 API 示例和术语**
 

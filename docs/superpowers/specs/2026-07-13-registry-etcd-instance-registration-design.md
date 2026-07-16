@@ -49,7 +49,7 @@ CAS 只能避免聚合列表的丢更新，不能解决“一条 KV 只能绑定
 例如：
 
 ```text
-prod/china/acme/account/http/clear/user/instances/019f5a56-7b1c-7c6e-8d3f-2a4b5c6d7e8f
+prod/china/acme/account/http/clear/user/instances/550e8400-e29b-41d4-a716-446655440000
 ```
 
 设计约束：
@@ -84,14 +84,14 @@ prod/china/acme/account/http/clear/user/instances/019f5a56-7b1c-7c6e-8d3f-2a4b5c
 `InstanceID` 表示一次可独立租约管理的注册生命周期身份。
 
 - 调用方传入的 `Endpoint.InstanceID` 必须为空；非空时 Register 返回 `ErrInvalidEndpoint`，不得静默覆盖。
-- Registry 在每次 Register 阶段调用 `github.com/google/uuid.NewV7()` 生成 UUID v7；生成失败时 Register 返回错误且不创建 lease。
+- Registry 在每次 Register 阶段调用 `github.com/google/uuid.NewRandom()` 生成随机 UUID v4；生成失败时 Register 返回错误且不创建 lease。
 - Registry 校验生成的 InstanceID 非空并将其编码到 key。
 - 不再使用包含路径分隔符的 `Endpoint.ID()` fallback 作为 etcd 实例 key。
 - 同一 Client 成功注册后重复调用 Register，返回 `ErrAlreadyRegistered`。
 - 如果生成的完整实例 key 已存在，返回 `ErrInstanceIDConflict`。
 - 当前不支持自动接管，也不提供 `WithTakeover`。
 
-UUID v7 只标识本次注册生命周期。进程重启会生成新 UUID，旧实例可能在 lease TTL 内短暂保留，这是正常的最终收敛。
+UUID v4 只标识本次注册生命周期。进程重启会生成新 UUID，旧实例可能在 lease TTL 内短暂保留，这是正常的最终收敛。
 
 ## 5. 公开 API
 
@@ -188,7 +188,7 @@ Register、Deregister 和 Close 是低频生命周期操作，使用 `registrati
 Register 按以下顺序执行：
 
 1. 获取 `registrationMu` 并保持到 Register 返回；已关闭 Client 返回 `ErrClientClosed`，`registration != nil` 返回 `ErrAlreadyRegistered`。
-2. 校验输入 Endpoint 的 InstanceID 为空；复制并归一化 Endpoint；补默认 Color；使用 `github.com/google/uuid.NewV7()` 生成 UUID v7。UUID 生成失败时直接返回，且不创建 lease。
+2. 校验输入 Endpoint 的 InstanceID 为空；复制并归一化 Endpoint；补默认 Color；使用 `github.com/google/uuid.NewRandom()` 生成随机 UUID v4。UUID 生成失败时直接返回，且不创建 lease。
 3. 校验构造实例 key 所需的字段，生成规范 key 和单 Endpoint JSON。
 4. 创建 lease。
 5. 使用单个 etcd 事务注册：
@@ -311,7 +311,7 @@ ErrClientClosed
 
 至少覆盖：
 
-1. InstanceID 为空时生成有效 UUID v7，Register 返回包含该 ID 的最终 Endpoint。
+1. InstanceID 为空时生成有效 UUID v4，Register 返回包含该 ID 的最终 Endpoint。
 2. 调用方提供非空 InstanceID 时返回 `ErrInvalidEndpoint`，且不创建 lease 或写入 KV。
 3. 两个 Client 注册同一服务时生成不同 InstanceID，etcd 中存在两个独立 KV。
 4. 一个实例 lease 过期或被撤销，只删除该实例 key。
@@ -331,7 +331,7 @@ ErrClientClosed
 ## 12. Breaking changes
 
 - 旧服务级 key 和 endpoints 列表 value 不再读取。
-- Register 拒绝调用方传入 InstanceID，改由 Registry 生成 UUID v7，并返回归一化 Endpoint。
+- Register 拒绝调用方传入 InstanceID，改由 Registry 生成随机 UUID v4，并返回归一化 Endpoint。
 - Deregister 不再接收 Endpoint。
 - Discover、Watch 不再接收服务列表和 ServiceOption，而是隐式包含当前 scope 并接受 additionalScopes。
 - GetService 改为接收 ServiceTarget。
