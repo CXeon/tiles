@@ -61,7 +61,7 @@ func New(cfg Config, resolver rpc.Resolver) (rpc.Client, error) {
 		return nil, errors.New("service name is required when resolver is set")
 	}
 	if cfg.ContentType == "" {
-		cfg.ContentType = "application/json"
+		cfg.ContentType = "application/json;charset=utf-8"
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
