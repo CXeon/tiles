@@ -100,6 +100,14 @@ func TestDiscoverFailureLeavesAllCachedScopesUnchanged(t *testing.T) {
 	oldKey := putTestInstance(t, client.handler.cli, testEndpoint("user"), "old-id")
 	_, err = client.Discover(context.Background())
 	require.NoError(t, err)
+	current := registry.DiscoveryScope{Company: "acme", Project: "account"}
+	other := registry.DiscoveryScope{Company: "other", Project: "ledger"}
+	generation := currentGeneration(t, client)
+	beforeRevisions, err := client.handler.cache.watchStartRevisions(
+		generation,
+		[]registry.DiscoveryScope{current},
+	)
+	require.NoError(t, err)
 
 	_, err = client.handler.cli.Delete(context.Background(), oldKey)
 	require.NoError(t, err)
@@ -118,6 +126,17 @@ func TestDiscoverFailureLeavesAllCachedScopesUnchanged(t *testing.T) {
 		Project: "ledger",
 	})
 	require.Error(t, err)
+	afterRevisions, revisionErr := client.handler.cache.watchStartRevisions(
+		generation,
+		[]registry.DiscoveryScope{current},
+	)
+	require.NoError(t, revisionErr)
+	require.Equal(t, beforeRevisions, afterRevisions)
+	_, revisionErr = client.handler.cache.watchStartRevisions(
+		generation,
+		[]registry.DiscoveryScope{other},
+	)
+	require.ErrorIs(t, revisionErr, registry.ErrDiscoveryRequired)
 	cached, _ := client.handler.cache.endpointsFor(currentGeneration(t, client), serviceKey{
 		Company: "acme",
 		Project: "account",
@@ -125,6 +144,28 @@ func TestDiscoverFailureLeavesAllCachedScopesUnchanged(t *testing.T) {
 	})
 	require.Len(t, cached, 1)
 	require.Equal(t, "old-id", cached[0].InstanceID)
+}
+
+func TestDiscoverPublishesResponseRevisionPlusOne(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	registered, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+
+	current := registry.DiscoveryScope{Company: registered.Company, Project: registered.Project}
+	prefix, err := buildProjectPrefix(registered, current)
+	require.NoError(t, err)
+	before, err := client.handler.cli.Get(context.Background(), prefix, clientv3.WithPrefix())
+	require.NoError(t, err)
+
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+	revisions, err := client.handler.cache.watchStartRevisions(
+		currentGeneration(t, client),
+		[]registry.DiscoveryScope{current},
+	)
+	require.NoError(t, err)
+	require.Equal(t, before.Header.Revision+1, revisions[scopeKeyFor(current)])
 }
 
 func TestDiscoverReturnsDetachedMapSliceAndExtra(t *testing.T) {

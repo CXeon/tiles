@@ -7,6 +7,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func testCheckpoints(scopes ...registry.DiscoveryScope) map[scopeKey]discoveryCheckpoint {
+	checkpoints := make(map[scopeKey]discoveryCheckpoint, len(scopes))
+	for index, scope := range scopes {
+		checkpoints[scopeKeyFor(scope)] = discoveryCheckpoint{
+			watchStartRevision: int64(index + 1),
+		}
+	}
+	return checkpoints
+}
+
 func TestEndpointCacheUpdatesAndDeletesOneInstance(t *testing.T) {
 	cache := newEndpointCache(func() registry.LoadBalancer { return registry.NewRoundRobinBalancer() })
 	const generation = 1
@@ -42,6 +52,7 @@ func TestEndpointCacheReplacesOnlyQueriedScopeAndRemovesStaleServices(t *testing
 		map[serviceKey]map[string]registry.Endpoint{
 			fresh: {"fresh-key": testEndpoint("fresh")},
 		},
+		testCheckpoints(current),
 	)
 	require.True(t, currentGeneration)
 
@@ -86,6 +97,7 @@ func TestEndpointCachePreservesLoadBalancerAcrossScopeReplacement(t *testing.T) 
 		map[serviceKey]map[string]registry.Endpoint{
 			service: {"new-key": testEndpoint("user")},
 		},
+		testCheckpoints(scope),
 	)
 	require.True(t, currentGeneration)
 	_, after := cache.endpointsFor(generation, service)
@@ -104,4 +116,63 @@ func TestEndpointCacheRejectsPreviousRegistrationGeneration(t *testing.T) {
 
 	require.Empty(t, endpoints)
 	require.Nil(t, loadBalancer)
+}
+
+func TestEndpointCachePublishesAndReadsCheckpointsByScope(t *testing.T) {
+	cache := newEndpointCache(func() registry.LoadBalancer { return registry.NewRoundRobinBalancer() })
+	const generation = 1
+	current := registry.DiscoveryScope{Company: "acme", Project: "account"}
+	other := registry.DiscoveryScope{Company: "payments", Project: "ledger"}
+	cache.reset(generation)
+
+	_, currentGeneration := cache.replaceAndSnapshot(
+		generation,
+		[]registry.DiscoveryScope{current, other},
+		map[serviceKey]map[string]registry.Endpoint{},
+		map[scopeKey]discoveryCheckpoint{
+			scopeKeyFor(current): {watchStartRevision: 11},
+			scopeKeyFor(other):   {watchStartRevision: 21},
+		},
+	)
+	require.True(t, currentGeneration)
+
+	_, currentGeneration = cache.replaceAndSnapshot(
+		generation,
+		[]registry.DiscoveryScope{current},
+		map[serviceKey]map[string]registry.Endpoint{},
+		map[scopeKey]discoveryCheckpoint{
+			scopeKeyFor(current): {watchStartRevision: 31},
+		},
+	)
+	require.True(t, currentGeneration)
+
+	revisions, err := cache.watchStartRevisions(generation, []registry.DiscoveryScope{current, other})
+	require.NoError(t, err)
+	require.Equal(t, int64(31), revisions[scopeKeyFor(current)])
+	require.Equal(t, int64(21), revisions[scopeKeyFor(other)])
+
+	cache.reset(2)
+	_, err = cache.watchStartRevisions(2, []registry.DiscoveryScope{current})
+	require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
+	_, err = cache.watchStartRevisions(generation, []registry.DiscoveryScope{current})
+	require.ErrorIs(t, err, registry.ErrNotRegistered)
+}
+
+func TestEndpointCacheRejectsOldGenerationSnapshotAndCheckpoint(t *testing.T) {
+	cache := newEndpointCache(func() registry.LoadBalancer { return registry.NewRoundRobinBalancer() })
+	current := registry.DiscoveryScope{Company: "acme", Project: "account"}
+	cache.reset(2)
+
+	_, currentGeneration := cache.replaceAndSnapshot(
+		1,
+		[]registry.DiscoveryScope{current},
+		map[serviceKey]map[string]registry.Endpoint{},
+		map[scopeKey]discoveryCheckpoint{
+			scopeKeyFor(current): {watchStartRevision: 10},
+		},
+	)
+	require.False(t, currentGeneration)
+
+	_, err := cache.watchStartRevisions(2, []registry.DiscoveryScope{current})
+	require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
 }

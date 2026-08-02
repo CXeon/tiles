@@ -6,11 +6,25 @@ import (
 	"github.com/CXeon/tiles/registry"
 )
 
+type scopeKey struct {
+	Company string
+	Project string
+}
+
+func scopeKeyFor(scope registry.DiscoveryScope) scopeKey {
+	return scopeKey{Company: scope.Company, Project: scope.Project}
+}
+
+type discoveryCheckpoint struct {
+	watchStartRevision int64
+}
+
 type endpointCache struct {
 	mu              sync.RWMutex
 	generation      uint64
 	instances       map[serviceKey]map[string]registry.Endpoint
 	loadBalancers   map[serviceKey]registry.LoadBalancer
+	checkpoints     map[scopeKey]discoveryCheckpoint
 	newLoadBalancer func() registry.LoadBalancer
 }
 
@@ -18,6 +32,7 @@ func newEndpointCache(factory func() registry.LoadBalancer) *endpointCache {
 	return &endpointCache{
 		instances:       make(map[serviceKey]map[string]registry.Endpoint),
 		loadBalancers:   make(map[serviceKey]registry.LoadBalancer),
+		checkpoints:     make(map[scopeKey]discoveryCheckpoint),
 		newLoadBalancer: factory,
 	}
 }
@@ -28,6 +43,7 @@ func (c *endpointCache) reset(generation uint64) {
 	c.generation = generation
 	c.instances = make(map[serviceKey]map[string]registry.Endpoint)
 	c.loadBalancers = make(map[serviceKey]registry.LoadBalancer)
+	c.checkpoints = make(map[scopeKey]discoveryCheckpoint)
 }
 
 func cloneEndpoint(endpoint registry.Endpoint) registry.Endpoint {
@@ -81,10 +97,10 @@ func (c *endpointCache) delete(generation uint64, service serviceKey, instanceKe
 	}
 }
 
-func scopeMembership(scopes []registry.DiscoveryScope) map[[2]string]struct{} {
-	membership := make(map[[2]string]struct{}, len(scopes))
+func scopeMembership(scopes []registry.DiscoveryScope) map[scopeKey]struct{} {
+	membership := make(map[scopeKey]struct{}, len(scopes))
 	for _, scope := range scopes {
-		membership[[2]string{scope.Company, scope.Project}] = struct{}{}
+		membership[scopeKeyFor(scope)] = struct{}{}
 	}
 	return membership
 }
@@ -93,6 +109,7 @@ func (c *endpointCache) replaceAndSnapshot(
 	generation uint64,
 	scopes []registry.DiscoveryScope,
 	fresh map[serviceKey]map[string]registry.Endpoint,
+	freshCheckpoints map[scopeKey]discoveryCheckpoint,
 ) (registry.CompanyRegistry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -102,7 +119,8 @@ func (c *endpointCache) replaceAndSnapshot(
 
 	queried := scopeMembership(scopes)
 	for service := range c.instances {
-		if _, ok := queried[[2]string{service.Company, service.Project}]; ok {
+		key := scopeKey{Company: service.Company, Project: service.Project}
+		if _, ok := queried[key]; ok {
 			delete(c.instances, service)
 			if _, remains := fresh[service]; !remains {
 				delete(c.loadBalancers, service)
@@ -117,7 +135,32 @@ func (c *endpointCache) replaceAndSnapshot(
 		c.instances[service] = copied
 		c.ensureLoadBalancerLocked(service)
 	}
+	for key := range queried {
+		c.checkpoints[key] = freshCheckpoints[key]
+	}
 	return c.snapshotLocked(queried), true
+}
+
+func (c *endpointCache) watchStartRevisions(
+	generation uint64,
+	scopes []registry.DiscoveryScope,
+) (map[scopeKey]int64, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if generation != c.generation {
+		return nil, registry.ErrNotRegistered
+	}
+
+	revisions := make(map[scopeKey]int64, len(scopes))
+	for _, scope := range scopes {
+		key := scopeKeyFor(scope)
+		checkpoint, ok := c.checkpoints[key]
+		if !ok {
+			return nil, registry.ErrDiscoveryRequired
+		}
+		revisions[key] = checkpoint.watchStartRevision
+	}
+	return revisions, nil
 }
 
 func (c *endpointCache) snapshot(
@@ -132,10 +175,11 @@ func (c *endpointCache) snapshot(
 	return c.snapshotLocked(scopeMembership(scopes)), true
 }
 
-func (c *endpointCache) snapshotLocked(queried map[[2]string]struct{}) registry.CompanyRegistry {
+func (c *endpointCache) snapshotLocked(queried map[scopeKey]struct{}) registry.CompanyRegistry {
 	result := make(registry.CompanyRegistry)
 	for service, instances := range c.instances {
-		if _, ok := queried[[2]string{service.Company, service.Project}]; !ok {
+		key := scopeKey{Company: service.Company, Project: service.Project}
+		if _, ok := queried[key]; !ok {
 			continue
 		}
 		if result[service.Company] == nil {

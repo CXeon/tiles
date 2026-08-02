@@ -52,6 +52,7 @@ func (h *handler) discover(ctx context.Context, additional []registry.DiscoveryS
 	}
 
 	fresh := make(map[serviceKey]map[string]registry.Endpoint)
+	freshCheckpoints := make(map[scopeKey]discoveryCheckpoint, len(scopes))
 	for _, scope := range scopes {
 		prefix, err := buildProjectPrefix(current, scope)
 		if err != nil {
@@ -75,8 +76,16 @@ func (h *handler) discover(ctx context.Context, additional []registry.DiscoveryS
 			}
 			fresh[service][string(kv.Key)] = endpoint
 		}
+		freshCheckpoints[scopeKeyFor(scope)] = discoveryCheckpoint{
+			watchStartRevision: response.Header.Revision + 1,
+		}
 	}
-	snapshot, currentGeneration := h.cache.replaceAndSnapshot(generation, scopes, fresh)
+	snapshot, currentGeneration := h.cache.replaceAndSnapshot(
+		generation,
+		scopes,
+		fresh,
+		freshCheckpoints,
+	)
 	if !currentGeneration {
 		return nil, registry.ErrNotRegistered
 	}

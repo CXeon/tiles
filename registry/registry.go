@@ -14,6 +14,7 @@ var (
 	ErrInstanceIDConflict        = errors.New("registry instance ID already exists")
 	ErrRegistrationOwnershipLost = errors.New("registry registration ownership lost")
 	ErrInvalidDiscoveryScope     = errors.New("invalid discovery scope")
+	ErrDiscoveryRequired         = errors.New("discover required before watch")
 	ErrInvalidServiceTarget      = errors.New("invalid service target")
 	ErrClientClosed              = errors.New("registry client is closed")
 )
