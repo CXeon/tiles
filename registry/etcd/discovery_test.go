@@ -322,6 +322,209 @@ func TestWatchRequiresRediscoverAfterReregister(t *testing.T) {
 	require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
 }
 
+func TestWatchReplaysPutBetweenDiscoverAndWatch(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	emptyScope := registry.DiscoveryScope{Company: "payments", Project: "ledger"}
+	_, err = client.Discover(context.Background(), emptyScope)
+	require.NoError(t, err)
+
+	invoice := testEndpoint("invoice")
+	invoice.Company = emptyScope.Company
+	invoice.Project = emptyScope.Project
+	putTestInstance(t, client.handler.cli, invoice, "gap-invoice")
+	require.NoError(t, client.Watch(context.Background(), emptyScope))
+
+	require.Eventually(t, func() bool {
+		cached, _ := client.handler.cache.endpointsFor(
+			currentGeneration(t, client),
+			serviceKey{Company: "payments", Project: "ledger", Service: "invoice"},
+		)
+		return len(cached) == 1 && cached[0].InstanceID == "gap-invoice"
+	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func TestWatchReplaysDeleteBetweenDiscoverAndWatch(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	key := putTestInstance(t, client.handler.cli, testEndpoint("user"), "stale-user")
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+
+	_, err = client.handler.cli.Delete(context.Background(), key)
+	require.NoError(t, err)
+	require.NoError(t, client.Watch(context.Background()))
+
+	require.Eventually(t, func() bool {
+		cached, _ := client.handler.cache.endpointsFor(
+			currentGeneration(t, client),
+			serviceKey{Company: "acme", Project: "account", Service: "user"},
+		)
+		return len(cached) == 0
+	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func TestWatchReplaysDeleteAndPutBetweenDiscoverAndWatch(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	oldKey := putTestInstance(t, client.handler.cli, testEndpoint("user"), "old-user")
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+
+	_, err = client.handler.cli.Delete(context.Background(), oldKey)
+	require.NoError(t, err)
+	replacement := testEndpoint("user")
+	replacement.Port = 8081
+	putTestInstance(t, client.handler.cli, replacement, "new-user")
+	require.NoError(t, client.Watch(context.Background()))
+
+	require.Eventually(t, func() bool {
+		cached, _ := client.handler.cache.endpointsFor(
+			currentGeneration(t, client),
+			serviceKey{Company: "acme", Project: "account", Service: "user"},
+		)
+		return len(cached) == 1 && cached[0].InstanceID == "new-user" && cached[0].Port == 8081
+	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func TestWatchUsesIndependentRevisionForEachScope(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	registered, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	current := registry.DiscoveryScope{Company: registered.Company, Project: registered.Project}
+	other := registry.DiscoveryScope{Company: "payments", Project: "ledger"}
+	_, err = client.Discover(context.Background(), other)
+	require.NoError(t, err)
+
+	invoice := testEndpoint("invoice")
+	invoice.Company = other.Company
+	invoice.Project = other.Project
+	putTestInstance(t, client.handler.cli, invoice, "gap-invoice")
+
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+	putTestInstance(t, client.handler.cli, testEndpoint("user"), "gap-user")
+
+	revisions, err := client.handler.cache.watchStartRevisions(
+		currentGeneration(t, client),
+		[]registry.DiscoveryScope{current, other},
+	)
+	require.NoError(t, err)
+	require.Less(t, revisions[scopeKeyFor(other)], revisions[scopeKeyFor(current)])
+
+	require.NoError(t, client.Watch(context.Background(), other))
+	require.Eventually(t, func() bool {
+		generation := currentGeneration(t, client)
+		users, _ := client.handler.cache.endpointsFor(
+			generation,
+			serviceKey{Company: "acme", Project: "account", Service: "user"},
+		)
+		invoices, _ := client.handler.cache.endpointsFor(
+			generation,
+			serviceKey{Company: "payments", Project: "ledger", Service: "invoice"},
+		)
+		return len(users) == 1 && users[0].InstanceID == "gap-user" &&
+			len(invoices) == 1 && invoices[0].InstanceID == "gap-invoice"
+	}, 5*time.Second, 25*time.Millisecond)
+}
+
+func TestWatchSubsetDoesNotConsumeUnrequestedScope(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	other := registry.DiscoveryScope{Company: "payments", Project: "ledger"}
+	_, err = client.Discover(context.Background(), other)
+	require.NoError(t, err)
+
+	putTestInstance(t, client.handler.cli, testEndpoint("user"), "gap-user")
+	invoice := testEndpoint("invoice")
+	invoice.Company = other.Company
+	invoice.Project = other.Project
+	putTestInstance(t, client.handler.cli, invoice, "gap-invoice")
+
+	require.NoError(t, client.Watch(context.Background()))
+	require.Eventually(t, func() bool {
+		users, _ := client.handler.cache.endpointsFor(
+			currentGeneration(t, client),
+			serviceKey{Company: "acme", Project: "account", Service: "user"},
+		)
+		return len(users) == 1 && users[0].InstanceID == "gap-user"
+	}, 5*time.Second, 25*time.Millisecond)
+	require.Never(t, func() bool {
+		invoices, _ := client.handler.cache.endpointsFor(
+			currentGeneration(t, client),
+			serviceKey{Company: "payments", Project: "ledger", Service: "invoice"},
+		)
+		return len(invoices) != 0
+	}, 500*time.Millisecond, 25*time.Millisecond)
+}
+
+func TestWatchPrefixStopsWhenStartRevisionIsCompacted(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	registered, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+
+	current := registry.DiscoveryScope{Company: registered.Company, Project: registered.Project}
+	revisions, err := client.handler.cache.watchStartRevisions(
+		currentGeneration(t, client),
+		[]registry.DiscoveryScope{current},
+	)
+	require.NoError(t, err)
+	startRevision := revisions[scopeKeyFor(current)]
+
+	compacted := testEndpoint("compacted")
+	compacted.InstanceID = "compacted-id"
+	key, err := buildInstanceKey(compacted)
+	require.NoError(t, err)
+	value, err := sonic.Marshal(compacted)
+	require.NoError(t, err)
+	firstPut, err := client.handler.cli.Put(context.Background(), key, string(value))
+	require.NoError(t, err)
+	require.Equal(t, startRevision, firstPut.Header.Revision)
+	secondPut, err := client.handler.cli.Put(context.Background(), key, string(value))
+	require.NoError(t, err)
+	require.Greater(t, secondPut.Header.Revision, startRevision)
+	_, err = client.handler.cli.Compact(
+		context.Background(),
+		secondPut.Header.Revision,
+		clientv3.WithCompactPhysical(),
+	)
+	require.NoError(t, err)
+
+	prefix, err := buildProjectPrefix(registered, current)
+	require.NoError(t, err)
+	generation := currentGeneration(t, client)
+	watchContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		client.handler.watchPrefix(
+			watchContext,
+			generation,
+			prefix,
+			startRevision,
+		)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher did not stop after compacted response")
+	}
+}
+
 func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T) {
 	endpoints := startEmbeddedEtcd(t)
 	client := newTestRegistry(t, endpoints)

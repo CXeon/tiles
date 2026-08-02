@@ -110,6 +110,11 @@ func (h *handler) applyWatchEvent(generation uint64, event *clientv3.Event) erro
 	return nil
 }
 
+type watchTarget struct {
+	prefix             string
+	watchStartRevision int64
+}
+
 func (h *handler) watch(ctx context.Context, additional []registry.DiscoveryScope) error {
 	current, generation, err := h.registeredEndpoint()
 	if err != nil {
@@ -119,29 +124,48 @@ func (h *handler) watch(ctx context.Context, additional []registry.DiscoveryScop
 	if err != nil {
 		return err
 	}
-	if _, err := h.cache.watchStartRevisions(generation, scopes); err != nil {
+	revisions, err := h.cache.watchStartRevisions(generation, scopes)
+	if err != nil {
 		return err
 	}
 
-	prefixes := make([]string, 0, len(scopes))
+	targets := make([]watchTarget, 0, len(scopes))
 	for _, scope := range scopes {
 		prefix, err := buildProjectPrefix(current, scope)
 		if err != nil {
 			return err
 		}
-		prefixes = append(prefixes, prefix)
+		targets = append(targets, watchTarget{
+			prefix:             prefix,
+			watchStartRevision: revisions[scopeKeyFor(scope)],
+		})
 	}
 
 	watchContext, cancel := context.WithCancel(context.Background())
 	h.cancelFuncWatch = cancel
-	for _, prefix := range prefixes {
-		go h.watchPrefix(watchContext, generation, prefix)
+	for _, target := range targets {
+		go h.watchPrefix(
+			watchContext,
+			generation,
+			target.prefix,
+			target.watchStartRevision,
+		)
 	}
 	return nil
 }
 
-func (h *handler) watchPrefix(ctx context.Context, generation uint64, prefix string) {
-	responses := h.cli.Watch(ctx, prefix, clientv3.WithPrefix())
+func (h *handler) watchPrefix(
+	ctx context.Context,
+	generation uint64,
+	prefix string,
+	watchStartRevision int64,
+) {
+	responses := h.cli.Watch(
+		ctx,
+		prefix,
+		clientv3.WithPrefix(),
+		clientv3.WithRev(watchStartRevision),
+	)
 	for response := range responses {
 		if response.Err() != nil {
 			return
