@@ -3,7 +3,7 @@
 - 日期：2026-07-17
 - 模块：`github.com/CXeon/tiles/registry/etcd`
 - 对应问题：风险 2——Discover 快照与 Watch 增量事件之间可能存在永久丢失的 revision 窗口
-- 状态：待审阅
+- 状态：已实现
 - 兼容性：API 方法签名兼容，但行为不兼容；新增一个标准错误，并要求现有调用方在 `Watch` 前完成对应 scope 的 `Discover`
 
 ## 1. 决策摘要

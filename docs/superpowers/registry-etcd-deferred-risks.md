@@ -1,28 +1,26 @@
 # Registry/etcd 暂缓风险清单
 
 - 记录日期：2026-07-13
-- 状态：暂缓
-- 当前优先级：先完成风险 1 的 spec、plan 与实现，再逐项讨论本清单
+- 最近更新：2026-08-03
+- 状态：风险 2 已完成；风险 3–7 暂缓
+- 当前优先级：风险 3——Watch 生命周期和错误传播
 
-本文只保存风险 2–7 的问题陈述和代码证据，不预先决定解决方案。风险 1 单独记录在 `specs/2026-07-13-registry-etcd-instance-registration-design.md`。
+本文记录风险 2–7 的状态和代码证据。风险 1 已按独立 spec 完成；风险 2 的实现依据见 [Discover–Watch revision 衔接设计](specs/2026-07-17-registry-etcd-discover-watch-revision-design.md)。
 
-## 风险 2：Watch 不初始化缓存（高风险）
+## 风险 2：Discover–Watch revision 衔接缺失（已完成）
 
-- `registry/etcd/README.md` 的示例在 `Watch` 后直接调用 `GetService`。
-- `registry/etcd/handler.go` 的 `watch` 只监听后续事件，没有先读取当前快照。
-- `getService` 只查询本地缓存。
-- 如果 Watch 启动后没有新的 PUT 事件，`GetService` 会返回 `ErrServiceNotFound`。
+标准流程保持 `Register → Discover → Watch → GetService`。Discover 为每个 Company/Project scope 保存 Range 响应的 `Header.Revision + 1`，Watch 使用该 scope 的精确 revision 建立项目级监听，因此两次调用之间发生的 PUT/DELETE 不会永久丢失。
 
-后续讨论需要确定：Watch 是否必须原子地完成“初始快照 + 从下一 revision 开始监听”，以及 Discover 与 Watch 的职责是否仍需同时保留。
+Watch 不负责初始化缓存；未完成对应 scope Discover 时返回 `ErrDiscoveryRequired`。compaction 后的自动重新 Discover、缓存处置、重试和错误暴露仍归风险 3，本次只保证不会静默降级为无 revision Watch。
 
-## 风险 3：Watch 生命周期和删除事件不稳（高风险）
+## 风险 3：Watch 生命周期和错误传播不稳（高风险）
 
 - Watch 使用 `context.Background()`，忽略调用方传入的 ctx。
 - 重复调用 Watch 会覆盖单个 `cancelFuncWatch`，旧 watcher 可能泄漏。
-- 当前 Delete 分支读取 `ev.Kv.Value`；etcd Delete 事件通常不携带被删除 value。
-- 当前实现没有使用 `WithPrevKV()`，因此 Delete 可能导致 watcher 退出并留下缓存脏数据。
+- watcher 遇到 compaction、解析失败或其他后台错误时只会停止，调用方无法获知缓存已经停止更新。
+- 风险 2 在起始 revision 已被 compact 时只停止 watcher；自动重新 Discover、缓存新鲜度策略、重建 watcher 和错误暴露仍由本风险处理。
 
-风险 1 改为实例级 key 后，Delete 可以根据完整实例 key 删除缓存，不再依赖 value；但 Watch 的上下文、重复调用、错误传播和关闭语义仍在本风险中处理。
+实例级 DELETE 已能根据完整 key 删除缓存；Watch 的上下文、重复调用、错误传播、恢复和关闭语义仍在本风险中处理。
 
 ## 风险 4：注册/注销状态机不完整（中高风险）
 

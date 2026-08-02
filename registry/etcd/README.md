@@ -95,29 +95,48 @@ result, err := client.Discover(ctx)
 追加其他项目：
 
 ```go
-result, err := client.Discover(ctx,
-    registry.DiscoveryScope{Company: "payments", Project: "ledger"},
-    registry.DiscoveryScope{Company: "shared", Project: "identity"},
-)
+scopes := []registry.DiscoveryScope{
+    {Company: "payments", Project: "ledger"},
+    {Company: "shared", Project: "identity"},
+}
+result, err := client.Discover(ctx, scopes...)
+if err != nil {
+    log.Fatal(err)
+}
+if err := client.Watch(ctx, scopes...); err != nil {
+    log.Fatal(err)
+}
 ```
 
 追加 scope 不会替换或排除当前项目，重复 scope 会去重。任一 scope 读取或解析失败时，本次 Discover 不修改任何缓存；全部成功后，只替换本次查询 scope 的缓存快照。
 
 ## 实时监听
 
+标准顺序是先 Discover，再 Watch：
+
 ```go
-if err := client.Watch(ctx); err != nil {
+scopes := []registry.DiscoveryScope{
+    {Company: "payments", Project: "ledger"},
+}
+_, err := client.Discover(ctx, scopes...)
+if err != nil {
+    log.Fatal(err)
+}
+if err := client.Watch(ctx, scopes...); err != nil {
     log.Fatal(err)
 }
 ```
 
-Watch 使用项目级同色前缀和 `WithPrefix()`：
+每个 scope 的 Discover 会把 Range 响应 `Header.Revision + 1` 与初始缓存快照一起保存。Watch 使用项目级同色 prefix、`WithPrefix()` 和该 scope 自己的 `WithRev(watchStartRevision)`，因此 Discover 返回后、watcher 在服务端建立前发生的 PUT/DELETE 仍会被补收。
 
+- Watch 不读取或重建初始快照。
+- Watch 的每个 scope 都必须已在当前注册代次成功 Discover；否则返回 `registry.ErrDiscoveryRequired`，且不启动任何 watcher。
 - PUT 解码单个 Endpoint，并按完整实例 key 新增或替换缓存项。
 - DELETE 只使用事件中的实例 key 删除缓存，不依赖 DELETE value。
-- 一个项目下新增任意服务都能被当前 Watch 观察到。
+- Watch 返回时后台 watcher 可能仍在补放历史事件，不提供“缓存已经追平”的 readiness 保证。
+- 如果起始 revision 已被 compact，当前 watcher 会停止；不会静默去掉 `WithRev` 后从当前时点继续。自动重新 Discover、缓存处置、重试和错误暴露属于后续 Watch 生命周期设计。
 
-Watch 的初始快照与 revision 无缝衔接、调用方 context、重复调用、后台错误传播和重连策略不属于当前实例级改造范围。
+进程内 checkpoint 按 Company/Project scope 保存，只用于初次建立 Watch，不随 Watch 事件推进，也不持久化。每次 Register 的新 generation、Deregister 和 Close 都会清空 checkpoint。
 
 ## 获取服务实例
 
@@ -153,6 +172,7 @@ map[serviceKey]map[instanceKey]registry.Endpoint
 - `instanceKey` 是完整、规范化的 etcd key。
 - Env、Cluster、Protocol、Color 固定在当前 Client 的当前注册代次中。
 - 每次成功 Register 都重置并切换缓存代次；Deregister 和 Close 使当前代次失效，异步返回的旧 Discover/Watch 更新不能污染新代次。
+- discovery checkpoint 按 Company/Project scope 保存，并与对应 Discover 快照在同一缓存写锁内发布。
 - `CompanyRegistry` 只是由缓存生成的返回快照，不作为内部规范状态。
 - 返回值会复制 map、slice 和 `Endpoint.Extra`，调用方不能修改内部缓存。
 
@@ -198,14 +218,14 @@ func main() {
     log.Printf("registered instance %s", registered.InstanceID)
     defer client.Deregister(ctx)
 
-    _, err = client.Discover(ctx, registry.DiscoveryScope{
-        Company: "payments",
-        Project: "ledger",
-    })
+    scopes := []registry.DiscoveryScope{
+        {Company: "payments", Project: "ledger"},
+    }
+    _, err = client.Discover(ctx, scopes...)
     if err != nil {
         log.Fatal(err)
     }
-    if err := client.Watch(ctx); err != nil {
+    if err := client.Watch(ctx, scopes...); err != nil {
         log.Fatal(err)
     }
 

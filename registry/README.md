@@ -20,8 +20,8 @@ type Client interface {
 调用顺序：
 
 1. `Register` 建立当前 Client 的环境、集群、协议和 Color 隔离上下文。
-2. `Discover` 拉取当前项目及追加项目的完整快照，并填充进程内缓存。
-3. `Watch` 订阅相同作用域内的后续实例变更。
+2. `Discover` 拉取当前项目及追加项目的完整快照，填充进程内缓存，并保存每个 scope 的 Watch 起始 revision。
+3. `Watch` 从对应 Discover 快照的下一条 revision 开始订阅相同作用域的实例变更。
 4. `GetService` 从缓存中选择实例。
 5. `Deregister` 注销当前 Client 自己注册的实例。
 6. `Close` 停止后台任务并释放 etcd 资源。
@@ -69,6 +69,9 @@ type DiscoveryScope struct {
 - Company 和 Project 必须同时非空。
 - Env、Cluster、Protocol、Color 始终继承当前注册实例，调用方不能跨 Color 发现。
 - 每个 scope 会发现该项目相同 Color 下的全部服务。
+- `Watch` 请求的每个 scope 都必须在当前注册代次成功 `Discover`，否则返回 `ErrDiscoveryRequired`，且不会启动任何 watcher。
+- `Discover {current, A, B}` 后可以只 `Watch {current, A}`；B 保持一次性快照，不接收增量。
+- `Watch` 返回只表示后台 watcher 已启动，不保证缓存已经追平历史事件。
 
 ## 服务选择
 
@@ -142,14 +145,17 @@ func main() {
     log.Printf("registered instance %s", registered.InstanceID)
     defer client.Deregister(ctx)
 
-    _, err = client.Discover(ctx, registry.DiscoveryScope{
-        Company: "shared-company",
-        Project: "shared-project",
-    })
+    scopes := []registry.DiscoveryScope{
+        {
+            Company: "shared-company",
+            Project: "shared-project",
+        },
+    }
+    _, err = client.Discover(ctx, scopes...)
     if err != nil {
         log.Fatal(err)
     }
-    if err := client.Watch(ctx); err != nil {
+    if err := client.Watch(ctx, scopes...); err != nil {
         log.Fatal(err)
     }
 
@@ -172,6 +178,7 @@ func main() {
 | `ErrInstanceIDConflict` | Registry 生成的实例 key 已存在 |
 | `ErrRegistrationOwnershipLost` | 注销时 key 已不存在或不再属于当前 lease |
 | `ErrInvalidDiscoveryScope` | 追加 scope 的 Company/Project 不完整 |
+| `ErrDiscoveryRequired` | 当前注册代次尚未 Discover 全部 Watch scope |
 | `ErrInvalidServiceTarget` | Service 为空，或 Company/Project 只提供一个 |
 | `ErrClientClosed` | Client 已关闭 |
 
