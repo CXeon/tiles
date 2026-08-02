@@ -32,6 +32,10 @@ func normalizeScopes(current registry.Endpoint, additional []registry.DiscoveryS
 func (h *handler) registeredEndpoint() (registry.Endpoint, uint64, error) {
 	h.registrationMu.Lock()
 	defer h.registrationMu.Unlock()
+	return h.registeredEndpointLocked()
+}
+
+func (h *handler) registeredEndpointLocked() (registry.Endpoint, uint64, error) {
 	if h.closed {
 		return registry.Endpoint{}, 0, registry.ErrClientClosed
 	}
@@ -116,7 +120,10 @@ type watchTarget struct {
 }
 
 func (h *handler) watch(ctx context.Context, additional []registry.DiscoveryScope) error {
-	current, generation, err := h.registeredEndpoint()
+	h.registrationMu.Lock()
+	defer h.registrationMu.Unlock()
+
+	current, generation, err := h.registeredEndpointLocked()
 	if err != nil {
 		return err
 	}

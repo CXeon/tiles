@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
@@ -320,6 +321,70 @@ func TestWatchRequiresRediscoverAfterReregister(t *testing.T) {
 	require.NoError(t, err)
 	err = client.Watch(context.Background())
 	require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
+}
+
+func TestWatchSerializesRegistrationLifecycleWhilePreparing(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+
+	client.handler.cache.mu.Lock()
+	client.handler.registrationMu.Lock()
+	watchStarted := make(chan struct{})
+	watchDone := make(chan error, 1)
+	go func() {
+		close(watchStarted)
+		watchDone <- client.Watch(context.Background())
+	}()
+	<-watchStarted
+	client.handler.registrationMu.Unlock()
+
+	registrationHeldByWatch := false
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for !registrationHeldByWatch {
+		select {
+		case <-deadline.C:
+			client.handler.cache.mu.Unlock()
+			require.NoError(t, <-watchDone)
+			t.Fatal("Watch did not hold registration state while waiting for checkpoints")
+		default:
+		}
+		if !client.handler.registrationMu.TryLock() {
+			registrationHeldByWatch = true
+			break
+		}
+		client.handler.registrationMu.Unlock()
+		runtime.Gosched()
+	}
+
+	lifecycleEntered := make(chan struct{})
+	go func() {
+		client.handler.registrationMu.Lock()
+		client.handler.registrationMu.Unlock()
+		close(lifecycleEntered)
+	}()
+
+	lifecycleEnteredDuringPreparation := false
+	select {
+	case <-lifecycleEntered:
+		lifecycleEnteredDuringPreparation = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	client.handler.cache.mu.Unlock()
+
+	require.NoError(t, <-watchDone)
+	if !lifecycleEnteredDuringPreparation {
+		select {
+		case <-lifecycleEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("registration lifecycle remained blocked after Watch returned")
+		}
+	}
+	require.False(t, lifecycleEnteredDuringPreparation)
 }
 
 func TestWatchReplaysPutBetweenDiscoverAndWatch(t *testing.T) {
