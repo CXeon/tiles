@@ -102,7 +102,7 @@ func TestInvoke_POST_Success(t *testing.T) {
 	srv := newSuccessServer(t, userResp{ID: 1, Name: "Alice"}, func(r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)
 		assert.Equal(t, "/api/users", r.URL.Path)
-		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		assert.Equal(t, "application/json;charset=utf-8", r.Header.Get("Content-Type"))
 		var body userReq
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		assert.Equal(t, "Alice", body.Name)
