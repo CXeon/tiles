@@ -218,6 +218,110 @@ func TestApplyWatchEventUpsertsOneInstanceAndDeletesByKey(t *testing.T) {
 	require.Empty(t, endpoints)
 }
 
+func requireNoWatchUpdate(
+	t *testing.T,
+	client *Registry,
+	endpoint registry.Endpoint,
+	instanceID string,
+) {
+	t.Helper()
+	endpoint.InstanceID = instanceID
+	key, err := buildInstanceKey(endpoint)
+	require.NoError(t, err)
+	value, err := sonic.Marshal(endpoint)
+	require.NoError(t, err)
+	service, _, err := parseInstanceKey(key)
+	require.NoError(t, err)
+	generation := currentGeneration(t, client)
+
+	timer := time.NewTimer(750 * time.Millisecond)
+	defer timer.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timer.C:
+			cached, _ := client.handler.cache.endpointsFor(generation, service)
+			require.Empty(t, cached)
+			return
+		case <-ticker.C:
+			_, err := client.handler.cli.Put(context.Background(), key, string(value))
+			require.NoError(t, err)
+			cached, _ := client.handler.cache.endpointsFor(generation, service)
+			require.Empty(t, cached)
+		}
+	}
+}
+
+func TestWatchRequiresDiscoverBeforeStartingAnyWatcher(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+
+	err = client.Watch(context.Background())
+	require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
+	require.Nil(t, client.handler.cancelFuncWatch)
+	requireNoWatchUpdate(t, client, testEndpoint("unwatched"), "unwatched-id")
+}
+
+func TestWatchRejectsUndiscoveredAdditionalScopeWithoutStartingCurrentWatcher(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+
+	err = client.Watch(context.Background(), registry.DiscoveryScope{
+		Company: "payments",
+		Project: "ledger",
+	})
+	require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
+	require.Nil(t, client.handler.cancelFuncWatch)
+	requireNoWatchUpdate(t, client, testEndpoint("unwatched"), "unwatched-id")
+}
+
+func TestWatchAllowsSubsetOfDiscoveredScopes(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	other := registry.DiscoveryScope{Company: "payments", Project: "ledger"}
+	_, err = client.Discover(context.Background(), other)
+	require.NoError(t, err)
+
+	require.NoError(t, client.Watch(context.Background()))
+}
+
+func TestWatchRejectsMismatchedCacheGeneration(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+
+	client.handler.cache.reset(currentGeneration(t, client) + 1)
+	err = client.Watch(context.Background())
+	require.ErrorIs(t, err, registry.ErrNotRegistered)
+}
+
+func TestWatchRequiresRediscoverAfterReregister(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	client := newTestRegistry(t, endpoints)
+	_, err := client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, client.Deregister(context.Background()))
+
+	_, err = client.Register(context.Background(), testEndpoint("caller"))
+	require.NoError(t, err)
+	err = client.Watch(context.Background())
+	require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
+}
+
 func TestWatchUsesProjectPrefixAndObservesAllServicesOfCurrentColor(t *testing.T) {
 	endpoints := startEmbeddedEtcd(t)
 	client := newTestRegistry(t, endpoints)
@@ -340,11 +444,24 @@ func TestOldWatchCannotPopulateCacheAfterReregisterWithDifferentColor(t *testing
 	client := newTestRegistry(t, endpoints)
 	_, err := client.Register(context.Background(), testEndpoint("caller"))
 	require.NoError(t, err)
+	_, err = client.Discover(context.Background())
+	require.NoError(t, err)
 	require.NoError(t, client.Watch(context.Background()))
 
 	ready := testEndpoint("ready")
-	readyKey := putTestInstance(t, client.handler.cli, ready, "ready-id")
+	ready.InstanceID = "ready-id"
+	readyKey, err := buildInstanceKey(ready)
+	require.NoError(t, err)
+	readyValue, err := sonic.Marshal(ready)
+	require.NoError(t, err)
 	require.Eventually(t, func() bool {
+		if _, putErr := client.handler.cli.Put(
+			context.Background(),
+			readyKey,
+			string(readyValue),
+		); putErr != nil {
+			return false
+		}
 		cached, _ := client.handler.cache.endpointsFor(currentGeneration(t, client), serviceKey{
 			Company: "acme", Project: "account", Service: "ready",
 		})

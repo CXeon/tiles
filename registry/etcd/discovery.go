@@ -119,14 +119,22 @@ func (h *handler) watch(ctx context.Context, additional []registry.DiscoveryScop
 	if err != nil {
 		return err
 	}
-	watchContext, cancel := context.WithCancel(context.Background())
-	h.cancelFuncWatch = cancel
+	if _, err := h.cache.watchStartRevisions(generation, scopes); err != nil {
+		return err
+	}
+
+	prefixes := make([]string, 0, len(scopes))
 	for _, scope := range scopes {
 		prefix, err := buildProjectPrefix(current, scope)
 		if err != nil {
-			cancel()
 			return err
 		}
+		prefixes = append(prefixes, prefix)
+	}
+
+	watchContext, cancel := context.WithCancel(context.Background())
+	h.cancelFuncWatch = cancel
+	for _, prefix := range prefixes {
 		go h.watchPrefix(watchContext, generation, prefix)
 	}
 	return nil
