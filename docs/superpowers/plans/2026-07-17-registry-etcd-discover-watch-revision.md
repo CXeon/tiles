@@ -8,6 +8,17 @@
 
 **Tech Stack:** Go 1.25.5、etcd client/server v3.6.7、`github.com/bytedance/sonic`、`github.com/stretchr/testify`、嵌入式 etcd 集成测试。
 
+## Global Constraints
+
+- 保留 `registry.Client` 现有方法签名；只新增公开标准错误 `registry.ErrDiscoveryRequired`，并收紧 Watch 前置条件。
+- 标准流程固定为 `Register → Discover(scopes...) → Watch(scopes...) → GetService`；Watch 不读取初始快照。
+- 每个 Company/Project scope 独立保存同一次成功 Range 的 `Header.Revision + 1`，并与初始缓存快照在同一 cache 写锁内发布。
+- Watch 启动任何 goroutine 前必须验证全部请求 scope；缺 checkpoint 返回 `ErrDiscoveryRequired`，generation 不匹配返回 `ErrNotRegistered`。
+- Watch 必须使用精确的 `clientv3.WithRev(watchStartRevision)`；不得降级为 revision 0 或当前 revision。
+- checkpoint 是固定的初次 Watch 起点，不随事件推进；clientv3 负责活跃 watcher 的可恢复断线续传。
+- compaction 后只停止 watcher；自动重新 Discover、缓存处置、错误暴露、重试、重复 Watch 和 ctx 生命周期仍属于风险 3。
+- 集成测试使用嵌入式 etcd 和真实 revision；间隙事件只写一次，不用 sleep 假定 watcher 已建立。
+
 ---
 
 ## 文件变更总览
@@ -41,6 +52,12 @@
 - Modify: `registry/etcd/cache_test.go:9-107`
 - Modify: `registry/etcd/discovery.go:44-84`
 - Modify: `registry/etcd/discovery_test.go:51-128`
+
+**Interfaces:**
+- Consumes: `normalizeScopes(registry.Endpoint, []registry.DiscoveryScope) ([]registry.DiscoveryScope, error)`、`endpointCache.generation`、`clientv3.GetResponse.Header.Revision`。
+- Produces: `scopeKey`、`scopeKeyFor(registry.DiscoveryScope) scopeKey`、`discoveryCheckpoint{watchStartRevision int64}`、`registry.ErrDiscoveryRequired`。
+- Produces: `endpointCache.replaceAndSnapshot(uint64, []registry.DiscoveryScope, map[serviceKey]map[string]registry.Endpoint, map[scopeKey]discoveryCheckpoint) (registry.CompanyRegistry, bool)`。
+- Produces: `endpointCache.watchStartRevisions(uint64, []registry.DiscoveryScope) (map[scopeKey]int64, error)`，供 Tasks 2–3 使用。
 
 - [ ] **Step 1: 编写 checkpoint 缓存和 Discover revision 的失败测试**
 
@@ -424,11 +441,51 @@ git commit -m "feat(registry): persist discovery checkpoints"
 - Modify: `registry/etcd/discovery.go:104-124`
 - Modify: `registry/etcd/discovery_test.go:180-240,297-328`
 
+**Interfaces:**
+- Consumes: Task 1 的 `endpointCache.watchStartRevisions`、`registry.ErrDiscoveryRequired` 和现有 `buildProjectPrefix`/`watchPrefix`。
+- Produces: `handler.watch` 的全有或全无前置校验；本任务暂不改变 `watchPrefix(context.Context, uint64, string)` 签名。
+- Guarantees: 返回任何前置错误时没有 watcher goroutine 启动；scope 子集允许启动；新 generation 必须重新 Discover。
+
 - [ ] **Step 1: 编写 Watch 前置条件、scope 子集和 generation 错误测试**
 
 在 `registry/etcd/discovery_test.go` 增加：
 
 ```go
+func requireNoWatchUpdate(
+    t *testing.T,
+    client *Registry,
+    endpoint registry.Endpoint,
+    instanceID string,
+) {
+    t.Helper()
+    endpoint.InstanceID = instanceID
+    key, err := buildInstanceKey(endpoint)
+    require.NoError(t, err)
+    value, err := sonic.Marshal(endpoint)
+    require.NoError(t, err)
+    service, _, err := parseInstanceKey(key)
+    require.NoError(t, err)
+    generation := currentGeneration(t, client)
+
+    timer := time.NewTimer(750 * time.Millisecond)
+    defer timer.Stop()
+    ticker := time.NewTicker(25 * time.Millisecond)
+    defer ticker.Stop()
+    for {
+        select {
+        case <-timer.C:
+            cached, _ := client.handler.cache.endpointsFor(generation, service)
+            require.Empty(t, cached)
+            return
+        case <-ticker.C:
+            _, err := client.handler.cli.Put(context.Background(), key, string(value))
+            require.NoError(t, err)
+            cached, _ := client.handler.cache.endpointsFor(generation, service)
+            require.Empty(t, cached)
+        }
+    }
+}
+
 func TestWatchRequiresDiscoverBeforeStartingAnyWatcher(t *testing.T) {
     endpoints := startEmbeddedEtcd(t)
     client := newTestRegistry(t, endpoints)
@@ -437,15 +494,8 @@ func TestWatchRequiresDiscoverBeforeStartingAnyWatcher(t *testing.T) {
 
     err = client.Watch(context.Background())
     require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
-
-    putTestInstance(t, client.handler.cli, testEndpoint("unwatched"), "unwatched-id")
-    require.Never(t, func() bool {
-        cached, _ := client.handler.cache.endpointsFor(
-            currentGeneration(t, client),
-            serviceKey{Company: "acme", Project: "account", Service: "unwatched"},
-        )
-        return len(cached) != 0
-    }, 500*time.Millisecond, 25*time.Millisecond)
+    require.Nil(t, client.handler.cancelFuncWatch)
+    requireNoWatchUpdate(t, client, testEndpoint("unwatched"), "unwatched-id")
 }
 
 func TestWatchRejectsUndiscoveredAdditionalScopeWithoutStartingCurrentWatcher(t *testing.T) {
@@ -461,15 +511,8 @@ func TestWatchRejectsUndiscoveredAdditionalScopeWithoutStartingCurrentWatcher(t 
         Project: "ledger",
     })
     require.ErrorIs(t, err, registry.ErrDiscoveryRequired)
-
-    putTestInstance(t, client.handler.cli, testEndpoint("unwatched"), "unwatched-id")
-    require.Never(t, func() bool {
-        cached, _ := client.handler.cache.endpointsFor(
-            currentGeneration(t, client),
-            serviceKey{Company: "acme", Project: "account", Service: "unwatched"},
-        )
-        return len(cached) != 0
-    }, 500*time.Millisecond, 25*time.Millisecond)
+    require.Nil(t, client.handler.cancelFuncWatch)
+    requireNoWatchUpdate(t, client, testEndpoint("unwatched"), "unwatched-id")
 }
 
 func TestWatchAllowsSubsetOfDiscoveredScopes(t *testing.T) {
@@ -622,6 +665,12 @@ git commit -m "feat(registry): require discovery before watch"
 **Files:**
 - Modify: `registry/etcd/discovery.go:104-138`
 - Modify: `registry/etcd/discovery_test.go:34-49,180-240`
+
+**Interfaces:**
+- Consumes: Task 1 的 per-scope revision map 和 Task 2 的全有或全无 Watch 前置校验。
+- Produces: `watchTarget{prefix string, watchStartRevision int64}`。
+- Produces: `handler.watchPrefix(context.Context, uint64, string, int64)`，第四个参数是不可变的初始 `watchStartRevision`。
+- Guarantees: 每个项目 prefix 使用自己的 `clientv3.WithRev`；compacted response 使该 watcher 返回，且不创建无 revision watcher。
 
 - [ ] **Step 1: 编写 Discover–Watch 调用间隙的 PUT/DELETE 回归测试**
 
@@ -782,7 +831,17 @@ func TestWatchSubsetDoesNotConsumeUnrequestedScope(t *testing.T) {
 }
 ```
 
-- [ ] **Step 3: 编写 compacted checkpoint 会终止 watcher 的测试**
+- [ ] **Step 3: 先运行 gap 测试，确认缺少 `WithRev` 时发生行为失败**
+
+Run:
+
+```bash
+go test ./registry/etcd -run 'TestWatch(Replays|UsesIndependentRevisionForEachScope|SubsetDoesNotConsumeUnrequestedScope)' -count=1
+```
+
+Expected: FAIL at runtime; the one-shot gap PUT/DELETE tests do not converge because the current `watchPrefix` starts after those events. 此时尚未加入下面签名不兼容的 compaction 测试，因此该命令必须真正执行测试，而不是停在编译阶段。
+
+- [ ] **Step 4: 编写 compacted checkpoint 会终止 watcher 的测试**
 
 增加以下测试，直接等待 `watchPrefix` 返回，证明实现不会去掉 revision 后从当前时点继续：
 
@@ -809,12 +868,15 @@ func TestWatchPrefixStopsWhenStartRevisionIsCompacted(t *testing.T) {
     require.NoError(t, err)
     value, err := sonic.Marshal(compacted)
     require.NoError(t, err)
-    putResponse, err := client.handler.cli.Put(context.Background(), key, string(value))
+    firstPut, err := client.handler.cli.Put(context.Background(), key, string(value))
     require.NoError(t, err)
-    require.Equal(t, startRevision, putResponse.Header.Revision)
+    require.Equal(t, startRevision, firstPut.Header.Revision)
+    secondPut, err := client.handler.cli.Put(context.Background(), key, string(value))
+    require.NoError(t, err)
+    require.Greater(t, secondPut.Header.Revision, startRevision)
     _, err = client.handler.cli.Compact(
         context.Background(),
-        putResponse.Header.Revision,
+        secondPut.Header.Revision,
         clientv3.WithCompactPhysical(),
     )
     require.NoError(t, err)
@@ -843,17 +905,17 @@ func TestWatchPrefixStopsWhenStartRevisionIsCompacted(t *testing.T) {
 }
 ```
 
-- [ ] **Step 4: 运行回归测试，确认未使用 `WithRev` 时会漏掉间隙事件**
+- [ ] **Step 5: 运行 compaction 测试，确认新签名尚未实现**
 
 Run:
 
 ```bash
-go test ./registry/etcd -run 'TestWatch(Replays|UsesIndependentRevisionForEachScope|SubsetDoesNotConsumeUnrequestedScope)|TestWatchPrefixStopsWhenStartRevisionIsCompacted' -count=1
+go test ./registry/etcd -run TestWatchPrefixStopsWhenStartRevisionIsCompacted -count=1
 ```
 
-Expected: FAIL; the three gap tests do not converge because current `watchPrefix` starts at the current etcd revision, and the compaction test does not compile until `watchPrefix` accepts `startRevision`.
+Expected: FAIL to compile because `watchPrefix` does not yet accept `startRevision`. The test compacts at a revision strictly greater than `startRevision`, matching etcd v3.6.7's `startRevision < compactRevision` condition.
 
-- [ ] **Step 5: 构造不可变 watch target，并给每个 prefix 添加自己的 `WithRev`**
+- [ ] **Step 6: 构造不可变 watch target，并给每个 prefix 添加自己的 `WithRev`**
 
 在 `registry/etcd/discovery.go` 增加：
 
@@ -933,7 +995,7 @@ func (h *handler) watchPrefix(
 
 不要更新 cache checkpoint：它只表示初次 Watch 的固定起点；活跃 watcher 的续传 revision 由 clientv3 内部维护。
 
-- [ ] **Step 6: 格式化并验证 revision 衔接**
+- [ ] **Step 7: 格式化并验证 revision 衔接**
 
 Run:
 
@@ -945,7 +1007,7 @@ go test ./registry/... -count=1
 
 Expected: all commands exit 0; an initially empty additional scope receives its one-shot gap PUT, gap DELETE/replace events are replayed, each scope uses its own revision, an omitted scope stays snapshot-only, and compacted history stops the watcher.
 
-- [ ] **Step 7: 提交 revision handoff**
+- [ ] **Step 8: 提交 revision handoff**
 
 ```bash
 git add registry/etcd/discovery.go registry/etcd/discovery_test.go
@@ -960,6 +1022,10 @@ git commit -m "fix(registry): hand off discovery revisions to watch"
 - Modify: `registry/etcd/README.md:87-120,144-217`
 - Modify: `docs/superpowers/registry-etcd-deferred-risks.md:1-24`
 - Modify: `docs/superpowers/specs/2026-07-17-registry-etcd-discover-watch-revision-design.md:3-7`
+
+**Interfaces:**
+- Consumes: Tasks 1–3 的最终公开错误、标准调用顺序、scope 对齐规则、readiness 和 compaction 行为。
+- Produces: 与代码一致的 `registry.Client` 注释、两份 README 示例、风险 2 完成记录和设计文档实现状态。
 
 - [ ] **Step 1: 更新 `registry.Client` 注释和标准错误表**
 
@@ -1081,7 +1147,7 @@ if err := client.Watch(ctx, scopes...); err != nil {
 # Registry/etcd 暂缓风险清单
 
 - 记录日期：2026-07-13
-- 最近更新：2026-07-17
+- 最近更新：2026-08-03
 - 状态：风险 2 已完成；风险 3–7 暂缓
 - 当前优先级：风险 3——Watch 生命周期和错误传播
 
@@ -1108,10 +1174,10 @@ Run:
 
 ```bash
 rg -n -C 2 'Discover|Watch|ErrDiscoveryRequired|compac|revision' registry/README.md registry/etcd/README.md docs/superpowers/registry-etcd-deferred-risks.md
-rg -n 'client\.Watch\(ctx\)' registry/README.md registry/etcd/README.md
+! rg -n 'client\.Watch\(ctx\)' registry/README.md registry/etcd/README.md
 ```
 
-Expected: the first command shows the new contract and limitations; the second command returns no matches in examples that previously Discover additional scopes. A no-additional-scope example may still call `Watch(ctx)` when its preceding Discover also has no additional scopes.
+Expected: both commands exit 0. The first command shows the new contract and limitations; the negated search proves all three Watch examples migrated away from bare `Watch(ctx)` and therefore cannot silently omit an additional scope. A future no-additional-scope example may use `Discover(ctx)` followed by `Watch(ctx)`, but must then be reviewed explicitly instead of being hidden among this migration's examples.
 
 - [ ] **Step 6: 格式化 Go 注释、检查文档 diff 并提交**
 
@@ -1142,6 +1208,10 @@ git commit -m "docs(registry): document revision-aware watch"
 - Verify: `registry/README.md`
 - Verify: `registry/etcd/README.md`
 - Verify: `docs/superpowers/registry-etcd-deferred-risks.md`
+
+**Interfaces:**
+- Consumes: Tasks 1–4 的全部代码、测试、文档和四个提交。
+- Produces: 普通测试、race、vet、全仓测试、diff 和工作区状态的最终验证证据；不新增生产接口。
 
 - [ ] **Step 1: 运行 Registry 普通测试**
 
