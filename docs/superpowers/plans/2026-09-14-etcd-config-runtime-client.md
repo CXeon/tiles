@@ -1,43 +1,43 @@
-# etcd Configuration Runtime Client Implementation Plan
+# etcd 配置运行时客户端实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **面向实施者：** 必须使用 `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans`，逐项执行本计划。所有步骤使用复选框（`- [ ]`）跟踪进度。
 
-**Goal:** Add the shared etcd release protocol and a production-ready `config/etcd` implementation that loads one compiled namespace, falls back to a local snapshot, watches the project `active` pointer, and preserves the existing `config.Config` contract.
+**目标：** 增加共享的 etcd 发布协议和生产可用的 `config/etcd` 实现。客户端加载一个已经编译完成的 namespace，在远端不可用时回退到本地快照，监听项目级 `active` 指针，并保持现有 `config.Config` 接口契约不变。
 
-**Architecture:** `internal/configdist` owns the key-space, release manifest, deterministic encoding, and checksums shared by the runtime client and publisher. `config/etcd` resolves `active` to one immutable effective configuration, stores it as an atomic in-memory snapshot, persists a plaintext last-known-good file, and runs one resynchronizing watch loop after `Load()`.
+**架构：** `internal/configdist` 负责运行时客户端与发布器共用的键空间、release manifest、确定性编码和校验和。`config/etcd` 将 `active` 解析为一份不可变的有效配置，以原子内存快照保存，同时持久化一份明文的最后有效文件，并在 `Load()` 后启动一个可重新同步的监听循环。
 
-**Tech Stack:** Go 1.25.5, etcd client/server v3.6.7, standard `encoding/json`, `github.com/mitchellh/mapstructure`, `github.com/stretchr/testify`.
+**技术栈：** Go 1.25.5、etcd client/server v3.6.7、标准库 `encoding/json`、`github.com/mitchellh/mapstructure`、`github.com/stretchr/testify`。
 
-**Spec:** `docs/superpowers/specs/2026-09-14-etcd-config-center-design.md`
+**设计文档：** `docs/superpowers/specs/2026-09-14-etcd-config-center-design.md`
 
-## Global Constraints
+## 全局约束
 
-- Scope is exactly `Env / Cluster / Company / Project / Service / Color / Namespace`; default `Color` is `clear`, default `Namespace` is `application`.
-- The runtime client reads only `active` and its compiled `Service/Color/Namespace` payload. It never reads Git, source layers, SOPS files, or merges inheritance layers.
-- One project release uses one Git commit SHA as its release ID; release payloads and manifest are immutable, while `active` is mutable.
-- Initial remote failure may fall back only to a valid local snapshot; absence of both remote configuration and local snapshot makes `Load()` fail.
-- A cache-started client performs simple full resynchronization when etcd returns; it does not replay historical configuration events.
-- Local cache is plaintext, directory mode `0700`, file mode `0600`, and is written atomically. Documentation must prohibit `/tmp`, shared volumes, image layers, and Git worktrees for production cache paths.
-- The etcd connection supports username/password and caller-supplied mTLS configuration. Runtime credentials are read-only operational credentials.
-- Configuration values and secrets must never appear in logs or error text.
-- Existing Apollo and Viper implementations remain unchanged except for shared documentation links.
+- 配置作用域严格为 `Env / Cluster / Company / Project / Service / Color / Namespace`；`Color` 默认是 `clear`，`Namespace` 默认是 `application`。
+- 运行时客户端只读取 `active` 和自身已编译的 `Service/Color/Namespace` 配置值，不读取 Git、源配置层或 SOPS 文件，也不在运行时合并继承层。
+- 一个项目 release 使用一个 Git commit SHA 作为 release ID；release 配置值和 manifest 不可变，只有 `active` 可变。
+- 首次读取远端失败时，只能回退到有效的本地快照；远端配置和本地快照都不存在时，`Load()` 必须失败。
+- 使用缓存启动的客户端在 etcd 恢复后执行一次简单的全量同步，不回放历史配置事件。
+- 本地缓存是明文，目录权限为 `0700`、文件权限为 `0600`，并采用原子写入。生产缓存路径不得使用 `/tmp`、共享卷、镜像层或 Git 工作树。
+- etcd 连接支持用户名/密码和调用方提供的 mTLS 配置；运行时凭证仅具有只读权限。
+- 配置值和密钥不得出现在日志或错误文本中。
+- 除增加交叉文档链接外，不修改现有 Apollo 和 Viper 实现。
 
 ---
 
-### Task 1: Shared release protocol and key-space
+### 任务 1：共享发布协议和键空间
 
-**Files:**
-- Create: `internal/configdist/keyspace.go`
-- Create: `internal/configdist/keyspace_test.go`
-- Create: `internal/configdist/release.go`
-- Create: `internal/configdist/release_test.go`
+**文件：**
+- 新建：`internal/configdist/keyspace.go`
+- 新建：`internal/configdist/keyspace_test.go`
+- 新建：`internal/configdist/release.go`
+- 新建：`internal/configdist/release_test.go`
 
-**Interfaces:**
-- Produces: `configdist.ProjectScope`, `configdist.RuntimeScope`, `configdist.ActiveKey`, `configdist.ManifestKey`, `configdist.ConfigKey`.
-- Produces: `configdist.Manifest`, `configdist.ManifestEntry`, `configdist.Encode`, `configdist.DecodeObject`, `configdist.Checksum`.
-- Consumes: no new project code.
+**接口关系：**
+- 产出：`configdist.ProjectScope`、`configdist.RuntimeScope`、`configdist.ActiveKey`、`configdist.ManifestKey`、`configdist.ConfigKey`。
+- 产出：`configdist.Manifest`、`configdist.ManifestEntry`、`configdist.Encode`、`configdist.DecodeObject`、`configdist.Checksum`。
+- 依赖：不依赖新增的项目代码。
 
-- [ ] **Step 1: Write failing key-space tests**
+- [ ] **步骤 1：编写会失败的键空间测试**
 
 ```go
 const releaseOne = "1111111111111111111111111111111111111111"
@@ -77,13 +77,13 @@ func TestReleaseKeysRejectShortOrUppercaseIDs(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run the key-space tests and verify failure**
+- [ ] **步骤 2：运行键空间测试并确认失败**
 
-Run: `go test ./internal/configdist -run 'TestRuntimeScope' -v`
+运行：`go test ./internal/configdist -run 'TestRuntimeScope' -v`
 
-Expected: FAIL because `ProjectScope`, `RuntimeScope`, and key builders do not exist.
+预期：失败，因为 `ProjectScope`、`RuntimeScope` 和键构造函数尚不存在。
 
-- [ ] **Step 3: Implement validated, escaped key builders**
+- [ ] **步骤 3：实现带校验和转义的键构造函数**
 
 ```go
 const RootPrefix = "/tiles/config/v1"
@@ -113,9 +113,9 @@ func ManifestKey(scope ProjectScope, releaseID string) (string, error)
 func ConfigKey(scope RuntimeScope, releaseID string) (string, error)
 ```
 
-Each function must reject empty required segments, normalize empty color/namespace, require scope segments to match `^[A-Za-z0-9][A-Za-z0-9._-]*$`, URL-path-escape every scope segment independently, and never pass unescaped input to `path.Join`. This also excludes the special path segments `.` and `..`. Release IDs must be lowercase full Git object IDs matching `^[0-9a-f]{40}([0-9a-f]{24})?$`; they are validated rather than escaped.
+每个函数都必须拒绝空的必填维度，将空 color/namespace 规范化为默认值，并要求所有作用域维度匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$`。每个维度需要独立做 URL 路径转义，未经转义的输入不得传入 `path.Join`；该规则同时排除特殊路径段 `.` 和 `..`。Release ID 必须是匹配 `^[0-9a-f]{40}([0-9a-f]{24})?$` 的小写完整 Git 对象 ID，对它只做格式校验，不做转义。
 
-- [ ] **Step 4: Write failing manifest and deterministic encoding tests**
+- [ ] **步骤 4：编写会失败的 manifest 与确定性编码测试**
 
 ```go
 func TestEncodeIsDeterministicAndChecksumMatches(t *testing.T) {
@@ -153,13 +153,13 @@ func TestManifestValidateRejectsMismatchedOrUnsortedEntries(t *testing.T) {
 }
 ```
 
-- [ ] **Step 5: Run the release tests and verify failure**
+- [ ] **步骤 5：运行 release 测试并确认失败**
 
-Run: `go test ./internal/configdist -run 'TestEncode|TestDecodeObject' -v`
+运行：`go test ./internal/configdist -run 'TestEncode|TestDecodeObject' -v`
 
-Expected: FAIL because release types and encoding functions do not exist.
+预期：失败，因为 release 类型和编码函数尚不存在。
 
-- [ ] **Step 6: Implement release types, deterministic JSON, and SHA-256**
+- [ ] **步骤 6：实现 release 类型、确定性 JSON 和 SHA-256**
 
 ```go
 var ErrInvalidPayload = errors.New("invalid configuration payload")
@@ -187,15 +187,15 @@ func Checksum(payload []byte) string
 func (m Manifest) Validate() error
 ```
 
-Use `encoding/json`; reject trailing JSON tokens, non-object roots, duplicate manifest entries, invalid entry checksums, non-positive schema versions, mismatched `ReleaseID`/`SourceCommit`, and unsorted entries. Sort manifest entries by service, then color, then namespace before encoding.
+使用 `encoding/json`；拒绝尾随 JSON token、非对象根节点、重复 manifest 条目、无效条目校验和、非正数 schema 版本、`ReleaseID` 与 `SourceCommit` 不一致以及条目未排序等情况。编码前依次按 service、color、namespace 对 manifest 条目排序。
 
-- [ ] **Step 7: Run protocol tests**
+- [ ] **步骤 7：运行协议测试**
 
-Run: `go test ./internal/configdist -v`
+运行：`go test ./internal/configdist -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 8: Commit the shared protocol**
+- [ ] **步骤 8：提交共享协议实现**
 
 ```bash
 git add internal/configdist
@@ -204,20 +204,20 @@ git commit -m "feat(config): define etcd release protocol"
 
 ---
 
-### Task 2: Runtime scope, immutable snapshot, reads, and diffs
+### 任务 2：运行时作用域、不可变快照、读取与差异计算
 
-**Files:**
-- Modify: `config/config.go`
-- Create: `config/etcd/types.go`
-- Create: `config/etcd/snapshot.go`
-- Create: `config/etcd/snapshot_test.go`
-- Create: `config/etcd/testutil_test.go`
+**文件：**
+- 修改：`config/config.go`
+- 新建：`config/etcd/types.go`
+- 新建：`config/etcd/snapshot.go`
+- 新建：`config/etcd/snapshot_test.go`
+- 新建：`config/etcd/testutil_test.go`
 
-**Interfaces:**
-- Consumes: `configdist.RuntimeScope`, `configdist.DecodeObject`, `configdist.Checksum`.
-- Produces: `config.Scope`, `etcd.Config`, `etcd.Status`, internal `snapshot`, `newSnapshot`, `snapshot.get`, and `diffSnapshots`.
+**接口关系：**
+- 依赖：`configdist.RuntimeScope`、`configdist.DecodeObject`、`configdist.Checksum`。
+- 产出：`config.Scope`、`etcd.Config`、`etcd.Status`，以及内部的 `snapshot`、`newSnapshot`、`snapshot.get`、`diffSnapshots`。
 
-Create these test-only helpers in `snapshot_test.go` and `testutil_test.go`:
+在 `snapshot_test.go` 和 `testutil_test.go` 中创建以下测试辅助项：
 
 ```go
 const (
@@ -233,9 +233,9 @@ func changeKeys(event *config.ChangeEvent) []string
 func changeTypes(event *config.ChangeEvent) []config.ChangeType
 ```
 
-Put the constants and `mustSnapshotWithRelease` in `testutil_test.go`; `mustSnapshot` uses `releaseOne`. The change helpers preserve event order while extracting exactly one field from each change.
+常量和 `mustSnapshotWithRelease` 放入 `testutil_test.go`；`mustSnapshot` 使用 `releaseOne`。变更辅助函数必须保持事件顺序，并从每个变更中只提取指定字段。
 
-- [ ] **Step 1: Write failing snapshot access and conversion tests**
+- [ ] **步骤 1：编写会失败的快照读取和类型转换测试**
 
 ```go
 func TestSnapshotReadsNestedValuesAndUnmarshals(t *testing.T) {
@@ -274,15 +274,15 @@ func TestSnapshotUnmarshalErrorDoesNotLeakValue(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run snapshot tests and verify failure**
+- [ ] **步骤 2：运行快照测试并确认失败**
 
-Run: `go test ./config/etcd -run 'TestSnapshot|TestDiffSnapshots' -v`
+运行：`go test ./config/etcd -run 'TestSnapshot|TestDiffSnapshots' -v`
 
-Expected: FAIL because the package and snapshot implementation do not exist.
+预期：失败，因为对应包和快照实现尚不存在。
 
-- [ ] **Step 3: Add the public scope and runtime options**
+- [ ] **步骤 3：增加公共作用域和运行时选项**
 
-Add to `config/config.go`:
+在 `config/config.go` 中增加：
 
 ```go
 type Scope struct {
@@ -296,7 +296,7 @@ type Scope struct {
 }
 ```
 
-Create `config/etcd/types.go` with:
+创建 `config/etcd/types.go`，内容包括：
 
 ```go
 var ErrDecodeConfig = errors.New("decode configuration into target failed")
@@ -321,9 +321,9 @@ type Status struct {
 }
 ```
 
-Defaults: dial timeout `5s`, request timeout `5s`, retry minimum `1s`, retry maximum `30s`, color `clear`, namespace `application`. Validation requires at least one endpoint, all other scope fields, a non-empty cache path, positive timeouts, and `RetryMin <= RetryMax`. Clone caller-provided TLS configuration before use.
+默认值：连接超时 `5s`、请求超时 `5s`、最小重试间隔 `1s`、最大重试间隔 `30s`、color 为 `clear`、namespace 为 `application`。校验要求至少一个 endpoint、其他作用域字段全部非空、缓存路径非空、所有超时为正数，且 `RetryMin <= RetryMax`。调用方传入的 TLS 配置必须克隆后再使用。
 
-- [ ] **Step 4: Implement immutable snapshots and precise diffs**
+- [ ] **步骤 4：实现不可变快照和精确差异计算**
 
 ```go
 type snapshot struct {
@@ -346,15 +346,15 @@ func (s *snapshot) unmarshalKey(key string, target any) error
 func diffSnapshots(oldSnapshot, newSnapshot *snapshot) *config.ChangeEvent
 ```
 
-Decode with `configdist.DecodeObject`, clone returned map/slice values before exposing them, walk dot-separated paths, use explicit numeric/string conversions compatible with current Apollo/Viper behavior, and use `mapstructure.Decode` for unmarshal operations. Translate mapstructure failures to `ErrDecodeConfig` with only the requested key path and target type; never wrap raw conversion errors because they may contain configuration values. Flatten only leaf values for diffs, compare with `reflect.DeepEqual`, and sort keys before constructing changes.
+使用 `configdist.DecodeObject` 解码；对外暴露 map/slice 前必须克隆；按点号分隔路径逐级查找；数值和字符串转换需要与当前 Apollo/Viper 行为兼容；反序列化使用 `mapstructure.Decode`。mapstructure 失败时统一转换为 `ErrDecodeConfig`，错误中只包含请求的键路径和目标类型；不得包装原始转换错误，因为其中可能包含配置值。差异计算只展开叶子值，使用 `reflect.DeepEqual` 比较，并在构造变更前对键排序。
 
-- [ ] **Step 5: Run snapshot tests**
+- [ ] **步骤 5：运行快照测试**
 
-Run: `go test ./config/etcd -run 'TestSnapshot|TestDiffSnapshots' -v`
+运行：`go test ./config/etcd -run 'TestSnapshot|TestDiffSnapshots' -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 6: Commit scope and snapshot behavior**
+- [ ] **步骤 6：提交作用域和快照行为**
 
 ```bash
 git add config/config.go config/etcd/types.go config/etcd/snapshot.go config/etcd/snapshot_test.go config/etcd/testutil_test.go
@@ -363,20 +363,20 @@ git commit -m "feat(config): add etcd snapshot model"
 
 ---
 
-### Task 3: Secure atomic local snapshot cache
+### 任务 3：安全的原子本地快照缓存
 
-**Files:**
-- Create: `config/etcd/cache.go`
-- Create: `config/etcd/cache_test.go`
-- Modify: `config/etcd/testutil_test.go`
+**文件：**
+- 新建：`config/etcd/cache.go`
+- 新建：`config/etcd/cache_test.go`
+- 修改：`config/etcd/testutil_test.go`
 
-**Interfaces:**
-- Consumes: internal `snapshot`, `newSnapshot`.
-- Produces: `diskCache`, `newDiskCache`, `diskCache.load`, `diskCache.save`.
+**接口关系：**
+- 依赖：内部的 `snapshot`、`newSnapshot`。
+- 产出：`diskCache`、`newDiskCache`、`diskCache.load`、`diskCache.save`。
 
-Add `func writeCacheFixture(t *testing.T, envelope string) string` to `testutil_test.go`; it creates a private parent directory, writes one `0600` cache fixture, and returns its path.
+在 `testutil_test.go` 中增加 `func writeCacheFixture(t *testing.T, envelope string) string`；它创建私有父目录，写入一个权限为 `0600` 的缓存测试文件，并返回该文件路径。
 
-- [ ] **Step 1: Write failing cache round-trip, permission, and corruption tests**
+- [ ] **步骤 1：编写会失败的缓存往返、权限和损坏检测测试**
 
 ```go
 func TestDiskCacheRoundTripAndPermissions(t *testing.T) {
@@ -403,13 +403,13 @@ func TestDiskCacheRejectsChecksumMismatch(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run cache tests and verify failure**
+- [ ] **步骤 2：运行缓存测试并确认失败**
 
-Run: `go test ./config/etcd -run 'TestDiskCache' -v`
+运行：`go test ./config/etcd -run 'TestDiskCache' -v`
 
-Expected: FAIL because `diskCache` and `ErrInvalidCache` do not exist.
+预期：失败，因为 `diskCache` 和 `ErrInvalidCache` 尚不存在。
 
-- [ ] **Step 3: Implement the versioned cache envelope and atomic write**
+- [ ] **步骤 3：实现带版本的缓存封装和原子写入**
 
 ```go
 var ErrInvalidCache = errors.New("invalid configuration cache")
@@ -431,15 +431,15 @@ func (c *diskCache) load() (*snapshot, error)
 func (c *diskCache) save(s *snapshot) error
 ```
 
-`save` must create/chmod the immediate parent to `0700`, create a `0600` temporary file in the same directory, encode the envelope, `Sync`, close, rename to the target, chmod the target to `0600`, and sync the parent directory. Remove only the exact temporary file on failure. `load` must reject wrong schema version, empty or invalid release ID, checksum mismatch, invalid JSON object payload, a cache file whose permission bits are broader than `0600`, or an immediate cache directory whose permission bits are broader than `0700`. Mark the loaded snapshot stale.
+`save` 必须创建直接父目录或将其权限设为 `0700`，在同一目录创建权限为 `0600` 的临时文件，编码缓存封装后依次执行 `Sync`、关闭、重命名为目标文件、将目标权限设为 `0600`，最后同步父目录。失败时只删除本次创建的那个临时文件。`load` 必须拒绝 schema 版本错误、release ID 为空或格式无效、校验和不匹配、JSON 根节点不是有效对象、缓存文件权限宽于 `0600`，或直接父目录权限宽于 `0700` 的情况；从缓存加载的快照必须标记为过期状态。
 
-- [ ] **Step 4: Run cache tests**
+- [ ] **步骤 4：运行缓存测试**
 
-Run: `go test ./config/etcd -run 'TestDiskCache' -v`
+运行：`go test ./config/etcd -run 'TestDiskCache' -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 5: Commit local cache support**
+- [ ] **步骤 5：提交本地缓存支持**
 
 ```bash
 git add config/etcd/cache.go config/etcd/cache_test.go config/etcd/testutil_test.go
@@ -448,21 +448,21 @@ git commit -m "feat(config): persist last-known-good etcd snapshot"
 
 ---
 
-### Task 4: Initial remote load with local fallback
+### 任务 4：首次远端加载与本地回退
 
-**Files:**
-- Create: `config/etcd/client.go`
-- Create: `config/etcd/remote.go`
-- Create: `config/etcd/client_test.go`
-- Modify: `config/etcd/testutil_test.go`
+**文件：**
+- 新建：`config/etcd/client.go`
+- 新建：`config/etcd/remote.go`
+- 新建：`config/etcd/client_test.go`
+- 修改：`config/etcd/testutil_test.go`
 
-**Interfaces:**
-- Consumes: `config.Config`, `config.Scope`, `configdist.ActiveKey`, `configdist.ConfigKey`, `diskCache`, and `snapshot`.
-- Produces: `etcd.Client`, `etcd.New`, `Client.Load`, all `config.Config` read methods, `Client.Status`, and internal `remoteStore.loadCurrent`.
+**接口关系：**
+- 依赖：`config.Config`、`config.Scope`、`configdist.ActiveKey`、`configdist.ConfigKey`、`diskCache`、`snapshot`。
+- 产出：`etcd.Client`、`etcd.New`、`Client.Load`、`config.Config` 的全部读取方法、`Client.Status`，以及内部的 `remoteStore.loadCurrent`。
 
-- [ ] **Step 1: Add an embedded-etcd test harness**
+- [ ] **步骤 1：增加嵌入式 etcd 测试工具**
 
-Create the same isolated listener and `embed.StartEtcd` pattern used by `registry/etcd/testutil_test.go`, but keep helpers local to package `config/etcd`:
+采用 `registry/etcd/testutil_test.go` 已使用的隔离监听器和 `embed.StartEtcd` 模式，但辅助函数只保留在 `config/etcd` 包内部：
 
 ```go
 func startEmbeddedEtcd(t *testing.T) []string
@@ -472,9 +472,9 @@ func testScope() config.Scope
 func testClientConfig(t *testing.T, endpoints []string, scope config.Scope) Config
 ```
 
-`putRelease` must write the immutable config key first and the project `active` key second. `testClientConfig` uses a unique cache file under `t.TempDir()` and short request/retry durations; all helpers register cleanup for clients and embedded servers they create.
+`putRelease` 必须先写不可变配置键，再写项目级 `active` 键。`testClientConfig` 在 `t.TempDir()` 下使用唯一缓存文件，并设置较短的请求和重试时间；所有辅助函数都要为其创建的客户端和嵌入式服务注册清理逻辑。
 
-- [ ] **Step 2: Write failing remote-load and fallback tests**
+- [ ] **步骤 2：编写会失败的远端加载和缓存回退测试**
 
 ```go
 func TestLoadUsesActiveReleaseAndPersistsCache(t *testing.T) {
@@ -507,13 +507,13 @@ func TestLoadFailsWhenRemoteAndCacheAreUnavailable(t *testing.T) {
 }
 ```
 
-- [ ] **Step 3: Run initial-load tests and verify failure**
+- [ ] **步骤 3：运行首次加载测试并确认失败**
 
-Run: `go test ./config/etcd -run 'TestLoad' -v`
+运行：`go test ./config/etcd -run 'TestLoad' -v`
 
-Expected: FAIL because `Client`, `New`, and remote loading do not exist.
+预期：失败，因为 `Client`、`New` 和远端加载逻辑尚不存在。
 
-- [ ] **Step 4: Implement the remote store**
+- [ ] **步骤 4：实现远端存储访问层**
 
 ```go
 type remoteSnapshot struct {
@@ -531,9 +531,9 @@ func (s *remoteStore) loadCurrent(ctx context.Context, scope configdist.RuntimeS
 func (s *remoteStore) close() error
 ```
 
-`loadCurrent` performs a default linearizable `Get(active)`, rejects missing/empty active values, then gets the immutable config key for that release. It returns the active response header revision for watch handoff. Errors may include key paths and release IDs, but never payload bytes.
+`loadCurrent` 首先使用默认的线性一致性读取执行 `Get(active)`，拒绝 active 缺失或值为空的情况，然后读取该 release 下的不可变配置键。它返回 active 响应头中的 revision，供后续 watch 无缝衔接。错误中可以包含键路径和 release ID，但不得包含配置值字节。
 
-- [ ] **Step 5: Implement the one-shot client and local fallback**
+- [ ] **步骤 5：实现单次加载客户端和本地回退**
 
 ```go
 var (
@@ -558,15 +558,15 @@ func (c *Client) Load() error
 func (c *Client) Status() Status
 ```
 
-`Load` validates/defaults configuration, creates the etcd client, tries remote with `RequestTimeout`, persists remote data before publishing it in memory, and falls back to `diskCache.load` on any remote load error. Wrap both causes under `ErrNoValidSnapshot` if fallback fails. Add compile-time assertion `var _ config.Config = (*Client)(nil)` and implement read methods by delegating to the current immutable snapshot. `Watch` may register handlers at this stage; Task 5 adds delivery. `Close` must safely close the etcd client even before background synchronization exists.
+`Load` 校验并补齐默认配置，创建 etcd 客户端，在 `RequestTimeout` 内尝试远端读取；远端数据必须先成功持久化，再发布为内存快照。任意远端读取错误都尝试回退到 `diskCache.load`；若缓存也失败，则将两个原因统一归入 `ErrNoValidSnapshot`。增加编译期断言 `var _ config.Config = (*Client)(nil)`，所有读取方法都委托给当前不可变快照。此阶段 `Watch` 可以完成处理器注册，事件投递在任务 5 中增加。即使后台同步尚未实现，`Close` 也必须能安全关闭 etcd 客户端。
 
-- [ ] **Step 6: Run client tests under the race detector**
+- [ ] **步骤 6：在竞态检测器下运行客户端测试**
 
-Run: `go test -race ./config/etcd -run 'TestLoad' -v`
+运行：`go test -race ./config/etcd -run 'TestLoad' -v`
 
-Expected: PASS.
+预期：通过，且无数据竞态。
 
-- [ ] **Step 7: Commit initial remote and fallback loading**
+- [ ] **步骤 7：提交首次远端加载和缓存回退**
 
 ```bash
 git add config/etcd/client.go config/etcd/remote.go config/etcd/client_test.go config/etcd/testutil_test.go
@@ -575,20 +575,20 @@ git commit -m "feat(config): load etcd release with cache fallback"
 
 ---
 
-### Task 5: Active-pointer watch and full resynchronization
+### 任务 5：监听 active 指针并支持全量重新同步
 
-**Files:**
-- Modify: `config/etcd/client.go`
-- Modify: `config/etcd/remote.go`
-- Create: `config/etcd/sync.go`
-- Create: `config/etcd/sync_test.go`
-- Modify: `config/etcd/testutil_test.go`
+**文件：**
+- 修改：`config/etcd/client.go`
+- 修改：`config/etcd/remote.go`
+- 新建：`config/etcd/sync.go`
+- 新建：`config/etcd/sync_test.go`
+- 修改：`config/etcd/testutil_test.go`
 
-**Interfaces:**
-- Consumes: `remoteStore.loadCurrent`, `remoteSnapshot.activeRevision`, `diskCache.save`.
-- Produces: internal `Client.startSync`, `Client.syncLoop`, `Client.applyRemote`, and `remoteStore.watchActive`.
+**接口关系：**
+- 依赖：`remoteStore.loadCurrent`、`remoteSnapshot.activeRevision`、`diskCache.save`。
+- 产出：内部的 `Client.startSync`、`Client.syncLoop`、`Client.applyRemote`、`remoteStore.watchActive`。
 
-- [ ] **Step 1: Write failing hot-update and cache-recovery tests**
+- [ ] **步骤 1：编写会失败的热更新和缓存恢复测试**
 
 ```go
 func TestActiveChangeReplacesSnapshotWithoutCallingWatch(t *testing.T) {
@@ -622,7 +622,7 @@ func TestCacheStartedClientConvergesWhenEtcdReturns(t *testing.T) {
 }
 ```
 
-Extend the test harness with a restartable embedded-etcd wrapper:
+扩展测试工具，增加一个可重启的嵌入式 etcd 封装：
 
 ```go
 type restartableEtcd struct {
@@ -639,15 +639,15 @@ func (e *restartableEtcd) Endpoints() []string
 func (e *restartableEtcd) Client(t *testing.T) *clientv3.Client
 ```
 
-Allocate fixed loopback client/peer URLs once, reuse one temporary data directory across `Start`, wait for `ReadyNotify`, wait for `StopNotify` in `Stop`, make repeated `Stop` safe, and register final cleanup.
+只分配一次固定的 loopback client/peer URL，多次 `Start` 共用同一个临时数据目录；启动时等待 `ReadyNotify`，`Stop` 时等待 `StopNotify`，重复调用 `Stop` 必须安全，并注册最终清理逻辑。
 
-- [ ] **Step 2: Run synchronization tests and verify failure**
+- [ ] **步骤 2：运行同步测试并确认失败**
 
-Run: `go test -race ./config/etcd -run 'TestActiveChange|TestCacheStartedClient' -v`
+运行：`go test -race ./config/etcd -run 'TestActiveChange|TestCacheStartedClient' -v`
 
-Expected: FAIL because `Load()` does not start synchronization.
+预期：失败，因为 `Load()` 尚未启动同步逻辑。
 
-- [ ] **Step 3: Implement exact-key watch creation**
+- [ ] **步骤 3：实现精确键监听**
 
 ```go
 func (s *remoteStore) watchActive(ctx context.Context, scope configdist.ProjectScope, startRevision int64) (clientv3.WatchChan, error) {
@@ -659,9 +659,9 @@ func (s *remoteStore) watchActive(ctx context.Context, scope configdist.ProjectS
 }
 ```
 
-Propagate key-validation errors before starting or restarting a watch; never convert them into a silently closed channel.
+启动或重新启动 watch 前必须向上返回键校验错误，不能将错误转换成一个静默关闭的 channel。
 
-- [ ] **Step 4: Implement one resynchronizing state machine**
+- [ ] **步骤 4：实现单一的可重新同步状态机**
 
 ```go
 func (c *Client) startSync(initialRevision int64)
@@ -670,18 +670,18 @@ func (c *Client) fullSync(ctx context.Context) (int64, error)
 func (c *Client) applyRemote(next remoteSnapshot) error
 ```
 
-Behavior:
+行为要求：
 
-1. Remote-started clients watch from `initialRevision + 1` so changes between `Get` and watch creation are not lost.
-2. Cache-started clients begin with `fullSync` because they have no trustworthy etcd revision.
-3. Any watch error, cancellation by compaction, channel close, DELETE event, malformed active value, or config fetch failure keeps the current snapshot and returns to `fullSync` with exponential backoff capped by `RetryMax`.
-4. A successful full sync resets backoff and establishes a new watch from the returned revision plus one.
-5. `applyRemote` validates and persists the cache before replacing in-memory state. Identical release IDs and checksums are no-ops.
-6. Retries stop immediately when the client context is canceled.
+1. 从远端成功启动的客户端从 `initialRevision + 1` 开始监听，避免遗漏 `Get` 与建立 watch 之间发生的变化。
+2. 使用缓存启动的客户端先执行 `fullSync`，因为它没有可信的 etcd revision。
+3. 遇到 watch 错误、因 compact 被取消、channel 关闭、DELETE 事件、active 值格式错误或配置读取失败时，保留当前快照，并以不超过 `RetryMax` 的指数退避重新进入 `fullSync`。
+4. 全量同步成功后重置退避，并从返回 revision 的下一个版本建立新 watch。
+5. `applyRemote` 必须先校验并持久化缓存，再替换内存状态；release ID 和校验和均相同时不做任何操作。
+6. 客户端 context 被取消后立即停止重试。
 
-Use a private jitter source or injectable delay function so tests use deterministic short intervals; never call `time.Sleep` directly in tests.
+使用私有抖动源或可注入的延迟函数，使测试能够使用确定性的短间隔；测试中不得直接调用 `time.Sleep`。
 
-- [ ] **Step 5: Add missed-update and malformed-release tests**
+- [ ] **步骤 5：增加防遗漏更新和无效 release 测试**
 
 ```go
 func TestWatchHandoffDoesNotMissActiveUpdate(t *testing.T)
@@ -690,15 +690,15 @@ func TestDeletedActiveKeepsCurrentSnapshotAndResyncs(t *testing.T)
 func TestCacheWriteFailureRejectsNewInMemorySnapshot(t *testing.T)
 ```
 
-Each test must assert the retained release ID and value, not merely the absence of a panic.
+每个测试都必须断言保留下来的 release ID 和配置值，不能只验证“没有 panic”。
 
-- [ ] **Step 6: Run synchronization tests**
+- [ ] **步骤 6：运行同步测试**
 
-Run: `go test -race ./config/etcd -run 'TestActive|TestCacheStarted|TestWatchHandoff|TestInvalidNewRelease|TestDeletedActive|TestCacheWriteFailure' -v`
+运行：`go test -race ./config/etcd -run 'TestActive|TestCacheStarted|TestWatchHandoff|TestInvalidNewRelease|TestDeletedActive|TestCacheWriteFailure' -v`
 
-Expected: PASS.
+预期：通过，且无数据竞态。
 
-- [ ] **Step 7: Commit automatic synchronization**
+- [ ] **步骤 7：提交自动同步实现**
 
 ```bash
 git add config/etcd/client.go config/etcd/remote.go config/etcd/sync.go config/etcd/sync_test.go
@@ -707,19 +707,19 @@ git commit -m "feat(config): watch active etcd release"
 
 ---
 
-### Task 6: Ordered change handlers and complete shutdown
+### 任务 6：有序变更处理器和完整关闭流程
 
-**Files:**
-- Modify: `config/etcd/client.go`
-- Modify: `config/etcd/sync.go`
-- Create: `config/etcd/events.go`
-- Create: `config/etcd/events_test.go`
+**文件：**
+- 修改：`config/etcd/client.go`
+- 修改：`config/etcd/sync.go`
+- 新建：`config/etcd/events.go`
+- 新建：`config/etcd/events_test.go`
 
-**Interfaces:**
-- Consumes: `diffSnapshots`, `config.ChangeHandler`.
-- Produces: `Client.Watch`, `Client.Close`, internal non-blocking ordered `eventQueue`.
+**接口关系：**
+- 依赖：`diffSnapshots`、`config.ChangeHandler`。
+- 产出：`Client.Watch`、`Client.Close`，以及内部非阻塞的有序 `eventQueue`。
 
-Before the tests, extend `config/etcd/testutil_test.go` with these exact helpers:
+编写测试前，在 `config/etcd/testutil_test.go` 中增加以下辅助函数：
 
 ```go
 func newLoadedTestClient(t *testing.T) (*Client, *clientv3.Client)
@@ -727,9 +727,9 @@ func activateNumberRelease(t *testing.T, raw *clientv3.Client, scope config.Scop
 func receiveInt(t *testing.T, values <-chan int) int
 ```
 
-`newLoadedTestClient` starts embedded etcd, publishes `releaseOne` with `{"number":1}`, loads the client, and registers `Close`. `activateNumberRelease` delegates to `putRelease`; `receiveInt` selects between the channel and a five-second timer so failures do not hang.
+`newLoadedTestClient` 启动嵌入式 etcd，发布内容为 `{"number":1}` 的 `releaseOne`，加载客户端并注册 `Close`。`activateNumberRelease` 委托给 `putRelease`；`receiveInt` 在结果 channel 和五秒定时器之间 select，避免测试失败时永久挂起。
 
-- [ ] **Step 1: Write failing handler ordering and shutdown tests**
+- [ ] **步骤 1：编写会失败的处理器顺序和关闭测试**
 
 ```go
 func TestWatchRequiresLoadAndDeliversChangesInOrder(t *testing.T) {
@@ -764,13 +764,13 @@ func TestCloseStopsSyncAndRejectsFurtherWatch(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run event tests and verify failure**
+- [ ] **步骤 2：运行事件测试并确认失败**
 
-Run: `go test -race ./config/etcd -run 'TestWatch|TestSlowHandler|TestClose' -v`
+运行：`go test -race ./config/etcd -run 'TestWatch|TestSlowHandler|TestClose' -v`
 
-Expected: FAIL because event dispatch is not implemented completely.
+预期：失败，因为事件分发尚未完整实现。
 
-- [ ] **Step 3: Implement the ordered queue and handler isolation**
+- [ ] **步骤 3：实现有序队列和处理器隔离**
 
 ```go
 type queuedEvent struct {
@@ -791,24 +791,24 @@ func (q *eventQueue) run(ctx context.Context, done chan<- struct{})
 func (q *eventQueue) close()
 ```
 
-`applyRemote` replaces the in-memory snapshot first, takes a copy of registered handlers, and enqueues a diff only when at least one leaf changed. The queue uses a mutex/condition and append operation so slow callbacks never block remote synchronization. Recover a callback panic inside the event worker and continue with the next handler; do not include event values in panic diagnostics.
+`applyRemote` 先替换内存快照，再复制已注册处理器；只有至少一个叶子值发生变化时才将差异事件入队。队列通过互斥锁、条件变量和追加操作实现，慢回调不能阻塞远端同步。在事件 worker 内部捕获回调 panic，然后继续执行下一个处理器；panic 诊断信息不得包含事件值。
 
-- [ ] **Step 4: Complete Watch and Close lifecycle**
+- [ ] **步骤 4：完成 Watch 和 Close 生命周期**
 
 ```go
 func (c *Client) Watch(handler config.ChangeHandler) error
 func (c *Client) Close(ctx context.Context) error
 ```
 
-Reject nil handlers. `Close` is idempotent: mark closed, cancel the root context, close/wake the event queue, wait for sync and event workers or return `ctx.Err()`, then close etcd. Never hold `Client.mu` while waiting. Reads after close return the last snapshot; mutating lifecycle methods return `ErrClientClosed`.
+拒绝 nil 处理器。`Close` 必须幂等：标记客户端已关闭、取消根 context、关闭并唤醒事件队列、等待同步和事件 worker 结束；若调用方 context 先结束则返回 `ctx.Err()`，最后关闭 etcd。等待期间不得持有 `Client.mu`。关闭后的读取仍返回最后一份快照；会改变生命周期的方法返回 `ErrClientClosed`。
 
-- [ ] **Step 5: Run event and full package tests**
+- [ ] **步骤 5：运行事件测试和包级完整测试**
 
-Run: `go test -race ./config/etcd -v`
+运行：`go test -race ./config/etcd -v`
 
-Expected: PASS with no race reports.
+预期：通过，且无数据竞态报告。
 
-- [ ] **Step 6: Commit events and shutdown**
+- [ ] **步骤 6：提交事件分发和关闭流程**
 
 ```bash
 git add config/etcd/client.go config/etcd/sync.go config/etcd/events.go config/etcd/events_test.go
@@ -817,22 +817,22 @@ git commit -m "feat(config): deliver ordered etcd change events"
 
 ---
 
-### Task 7: Runtime documentation and repository verification
+### 任务 7：运行时文档和仓库级验证
 
-**Files:**
-- Create: `config/etcd/README.md`
-- Modify: `config/README.md`
-- Modify: `README.md`
-- Test: `config/etcd/*_test.go`
-- Test: `internal/configdist/*_test.go`
+**文件：**
+- 新建：`config/etcd/README.md`
+- 修改：`config/README.md`
+- 修改：`README.md`
+- 测试：`config/etcd/*_test.go`
+- 测试：`internal/configdist/*_test.go`
 
-**Interfaces:**
-- Consumes: all runtime interfaces from Tasks 1–6.
-- Produces: documented initialization, operational security requirements, and final runtime verification evidence.
+**接口关系：**
+- 依赖：任务 1–6 产出的全部运行时接口。
+- 产出：初始化说明、运行安全要求，以及最终运行时验证证据。
 
-- [ ] **Step 1: Write README examples that compile as tests**
+- [ ] **步骤 1：先把 README 示例写成可编译测试**
 
-Add `ExampleNew` to `config/etcd/client_test.go` before documenting it:
+编写文档前，先在 `config/etcd/client_test.go` 中增加 `ExampleNew`：
 
 ```go
 func ExampleNew() {
@@ -849,41 +849,41 @@ func ExampleNew() {
 }
 ```
 
-- [ ] **Step 2: Run the example test**
+- [ ] **步骤 2：运行示例测试**
 
-Run: `go test ./config/etcd -run ExampleNew -v`
+运行：`go test ./config/etcd -run ExampleNew -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 3: Document runtime behavior and security boundaries**
+- [ ] **步骤 3：记录运行时行为和安全边界**
 
-`config/etcd/README.md` must include: full `Config` fields, mTLS example, exact etcd keys read, remote-first/cache-fallback startup table, stale status inspection, automatic active watch, re-unmarshal requirement for components, plaintext cache permissions, and a warning that config values must not be logged. Its network section must state that production etcd is reached directly over internal mTLS and is not exposed through Nginx.
+`config/etcd/README.md` 必须包括：完整 `Config` 字段、mTLS 示例、客户端实际读取的 etcd 键、远端优先/缓存回退启动表、过期状态检查、自动监听 active、组件热更新时需要重新反序列化、明文缓存权限，以及禁止记录配置值的警告。网络章节必须明确：生产 etcd 通过内网 mTLS 直连，不经过 Nginx 对外暴露。
 
-Update `config/README.md` and root `README.md` to list `config/etcd` as the GitOps-oriented remote configuration implementation. Do not describe Apollo migration or claim that etcd provides a management UI.
+更新 `config/README.md` 和根目录 `README.md`，将 `config/etcd` 列为面向 GitOps 的远程配置实现。不得描述 Apollo 迁移，也不得声称 etcd 自带配置管理 UI。
 
-- [ ] **Step 4: Run focused verification**
+- [ ] **步骤 4：运行专项验证**
 
-Run: `go test -race ./internal/configdist ./config/etcd`
+运行：`go test -race ./internal/configdist ./config/etcd`
 
-Expected: PASS with no race reports.
+预期：通过，且无数据竞态报告。
 
-- [ ] **Step 5: Run repository verification**
+- [ ] **步骤 5：运行全仓库验证**
 
-Run: `go test ./...`
+运行：`go test ./...`
 
-Expected: PASS for all repository packages.
+预期：仓库全部包测试通过。
 
-- [ ] **Step 6: Inspect formatting and dependency state**
+- [ ] **步骤 6：检查格式和依赖状态**
 
-Run: `gofmt -w internal/configdist/*.go config/config.go config/etcd/*.go`
+运行：`gofmt -w internal/configdist/*.go config/config.go config/etcd/*.go`
 
-Run: `go mod tidy`
+运行：`go mod tidy`
 
-Run: `git diff --check`
+运行：`git diff --check`
 
-Expected: no output from `git diff --check`; `go.mod` keeps etcd v3.6.7 and promotes only dependencies directly imported by the new packages.
+预期：`git diff --check` 无输出；`go.mod` 保持 etcd v3.6.7，只将新包直接导入的依赖提升为直接依赖。
 
-- [ ] **Step 7: Commit runtime docs and final adjustments**
+- [ ] **步骤 7：提交运行时文档和最终调整**
 
 ```bash
 git add README.md config/README.md config/etcd internal/configdist go.mod go.sum
@@ -892,8 +892,8 @@ git commit -m "docs(config): document etcd runtime client"
 
 ---
 
-## Self-Review Record
+## 自审记录
 
-- **Spec coverage:** §2 scope and defaults → Tasks 1–2; §5.1 key-space/release protocol → Task 1; §6 runtime reads and lifecycle → Tasks 2, 4–6; §6.2 plaintext cache → Task 3; §7 authentication/network boundaries → Tasks 2, 4, and 7; §8 client/compatibility tests → Tasks 2–7.
-- **Placeholder scan:** all referenced production types and test helpers have an owning file and an explicit signature; no deferred implementation placeholders remain.
-- **Type consistency:** `Client` implements every method of the existing `config.Config`; `config.Scope` converts once to `configdist.RuntimeScope`; publisher-facing release types live only in `internal/configdist`; `Status` is additive and does not change the shared interface.
+- **设计覆盖：** §2 作用域和默认值 → 任务 1–2；§5.1 键空间和发布协议 → 任务 1；§6 运行时读取和生命周期 → 任务 2、4–6；§6.2 明文缓存 → 任务 3；§7 认证和网络边界 → 任务 2、4、7；§8 客户端与兼容性测试 → 任务 2–7。
+- **占位项检查：** 所有引用的生产类型和测试辅助函数都有明确的所属文件与函数签名，不存在延后实现的占位内容。
+- **类型一致性：** `Client` 实现现有 `config.Config` 的全部方法；`config.Scope` 只转换一次成为 `configdist.RuntimeScope`；发布器使用的 release 类型只定义在 `internal/configdist`；`Status` 是增量能力，不改变共享接口。

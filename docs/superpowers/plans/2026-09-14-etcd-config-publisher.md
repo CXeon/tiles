@@ -1,50 +1,50 @@
-# etcd Configuration Compiler and Publisher Implementation Plan
+# etcd 配置编译器与发布器实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **面向实施者：** 必须使用 `superpowers:subagent-driven-development`（推荐）或 `superpowers:executing-plans`，逐项执行本计划。所有步骤使用复选框（`- [ ]`）跟踪进度。
 
-**Goal:** Build `configctl`, a deterministic directory-scanning compiler and publisher that decrypts SOPS fragments in memory, renders complete effective configurations, validates optional JSON Schemas, writes immutable etcd releases, and atomically activates or rolls them back.
+**目标：** 构建 `configctl`。它是一个采用确定性目录扫描的配置编译器和发布器，能够在内存中解密 SOPS 片段、生成完整有效配置、校验可选 JSON Schema、写入不可变 etcd release，并以原子方式激活或回滚 release。
 
-**Architecture:** `internal/configcompiler` owns filesystem discovery, YAML normalization, inheritance merging, secret-path tracking, schema validation, and redacted rendering. `internal/configpublisher` owns immutable etcd writes, release manifest verification, compare-and-swap activation, and rollback. `cmd/configctl` is a thin standard-library CLI over those packages and can run locally or unchanged inside a future CI pipeline.
+**架构：** `internal/configcompiler` 负责文件系统发现、YAML 规范化、继承合并、敏感路径跟踪、schema 校验和脱敏渲染。`internal/configpublisher` 负责 etcd 不可变写入、release manifest 校验、CAS 激活和回滚。`cmd/configctl` 是建立在这些包上的轻量标准库 CLI，既可在本地运行，也可原样接入未来的 CI 流程。
 
-**Tech Stack:** Go 1.25.5, etcd client/server v3.6.7, `github.com/goccy/go-yaml` v1.19.2, `github.com/santhosh-tekuri/jsonschema/v6` v6.0.3, external `sops` CLI, `github.com/stretchr/testify`.
+**技术栈：** Go 1.25.5、etcd client/server v3.6.7、`github.com/goccy/go-yaml` v1.19.2、`github.com/santhosh-tekuri/jsonschema/v6` v6.0.3、外部 `sops` CLI、`github.com/stretchr/testify`。
 
-**Spec:** `docs/superpowers/specs/2026-09-14-etcd-config-center-design.md`
+**设计文档：** `docs/superpowers/specs/2026-09-14-etcd-config-center-design.md`
 
-## Global Constraints
+## 全局约束
 
-- Execute `docs/superpowers/plans/2026-09-14-etcd-config-runtime-client.md` Task 1 first; this plan consumes `internal/configdist` without redefining release keys or manifest types.
-- The centralized Git repository is the only source of configuration. Directory structure declares services, colors, and namespaces; there is no project manifest.
-- Merge order is project `clear`, service `clear`, then service color. There is no project-level non-clear color.
-- Maps merge recursively; scalars and arrays replace lower layers; cross-layer type changes fail; inherited keys cannot be deleted.
-- Every service requires `clear/application.yaml`; an empty `{}` source file may declare a service or color with no differences.
-- Secret files are named `<namespace>.secrets.sops.yaml`, are decrypted only in memory, and may not duplicate a leaf key from the same layer's plain file.
-- One publish compiles the whole project into a single immutable Git-SHA release and changes only the project `active` key after all payloads and the manifest verify.
-- `validate` never contacts etcd; `render` always redacts secret-derived values; `publish` and errors never print effective payloads.
-- The exact CI platform, external secret manager, release retention, and management UI are outside this plan.
+- 必须先执行 `docs/superpowers/plans/2026-09-14-etcd-config-runtime-client.md` 的任务 1；本计划直接复用 `internal/configdist`，不重复定义 release 键或 manifest 类型。
+- 集中式 Git 仓库是配置的唯一来源。服务、颜色和 namespace 由目录结构声明，不维护额外的项目 manifest。
+- 合并顺序为项目 `clear`、服务 `clear`、服务 color；不支持项目级非 clear 颜色。
+- map 递归合并；标量和数组整体覆盖低优先级层；跨层类型变化失败；不能删除继承键。
+- 每个服务都必须提供 `clear/application.yaml`；内容为 `{}` 的源文件可以声明一个没有差异配置的服务或颜色。
+- 密钥文件命名为 `<namespace>.secrets.sops.yaml`，只在内存中解密，并且不能与同一层普通文件中的叶子键重复。
+- 一次发布将整个项目编译为一个不可变的 Git-SHA release；所有配置值和 manifest 验证完成后，只修改项目级 `active` 键。
+- `validate` 不连接 etcd；`render` 始终脱敏由密钥文件产生的值；`publish` 和错误信息不得输出有效配置内容。
+- 具体 CI 平台、外部密钥管理系统、release 清理策略和管理 UI 不在本计划范围内。
 
 ---
 
-### Task 1: Directory scanner and source declaration model
+### 任务 1：目录扫描器和源配置声明模型
 
-**Files:**
-- Create: `internal/configcompiler/model.go`
-- Create: `internal/configcompiler/scanner.go`
-- Create: `internal/configcompiler/scanner_test.go`
+**文件：**
+- 新建：`internal/configcompiler/model.go`
+- 新建：`internal/configcompiler/scanner.go`
+- 新建：`internal/configcompiler/scanner_test.go`
 
-**Interfaces:**
-- Consumes: `configdist.ProjectScope`.
-- Produces: `configcompiler.SourceProject`, `SourceService`, `SourceLayer`, `Target`, `Scan`, and `SourceProject.Targets`.
+**接口关系：**
+- 依赖：`configdist.ProjectScope`。
+- 产出：`configcompiler.SourceProject`、`SourceService`、`SourceLayer`、`Target`、`Scan`、`SourceProject.Targets`。
 
-Create these test-only helpers at the top of `scanner_test.go`:
+在 `scanner_test.go` 顶部创建以下测试辅助函数：
 
 ```go
 func writeProjectTree(t *testing.T, files map[string]string) string
 func testProjectScope() configdist.ProjectScope
 ```
 
-`writeProjectTree` creates a unique root under `t.TempDir()`, creates only the parent directories named by the fixture, writes each file with mode `0600`, and rejects absolute or parent-traversing fixture paths. `testProjectScope` returns the `prod/china/acme/account` scope used throughout compiler tests.
+`writeProjectTree` 在 `t.TempDir()` 下创建唯一根目录，只创建测试数据明确指定的父目录，以 `0600` 权限写入文件，并拒绝绝对路径或包含父目录穿越的测试路径。`testProjectScope` 返回编译器测试统一使用的 `prod/china/acme/account` 作用域。
 
-- [ ] **Step 1: Write failing valid-tree and discovery tests**
+- [ ] **步骤 1：编写会失败的合法目录树和发现测试**
 
 ```go
 func TestScanDiscoversServicesColorsAndNamespaceUnion(t *testing.T) {
@@ -78,7 +78,7 @@ func TestScanAcceptsEmptyApplicationAsColorMarker(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Write failing rejection tests**
+- [ ] **步骤 2：编写会失败的非法目录拒绝测试**
 
 ```go
 func TestScanRejectsMissingClearApplication(t *testing.T)
@@ -88,15 +88,15 @@ func TestScanRejectsSchemaOutsideServiceClear(t *testing.T)
 func TestScanRejectsSecretFileWithoutMatchingNamespaceName(t *testing.T)
 ```
 
-Each test creates exactly one invalid tree and asserts `errors.Is(err, ErrInvalidSourceTree)` plus the offending relative path in the error.
+每个测试只创建一种非法目录树，断言 `errors.Is(err, ErrInvalidSourceTree)`，并确认错误信息包含对应的相对路径。
 
-- [ ] **Step 3: Run scanner tests and verify failure**
+- [ ] **步骤 3：运行扫描器测试并确认失败**
 
-Run: `go test ./internal/configcompiler -run 'TestScan' -v`
+运行：`go test ./internal/configcompiler -run 'TestScan' -v`
 
-Expected: FAIL because the package and scanner do not exist.
+预期：失败，因为对应包和扫描器尚不存在。
 
-- [ ] **Step 4: Implement the source model**
+- [ ] **步骤 4：实现源配置模型**
 
 ```go
 var ErrInvalidSourceTree = errors.New("invalid configuration source tree")
@@ -129,15 +129,15 @@ func (p *SourceProject) Targets() []Target
 func (p *SourceProject) Layers(target Target) []SourceLayer
 ```
 
-Use `os.ReadDir` and `DirEntry.Type`; reject symlinks at every scanned level. Accept only service/color/namespace segments matching `^[A-Za-z0-9][A-Za-z0-9._-]*$`, reserve `_project`, parse `.secrets.sops.yaml` before the generic `.yaml` suffix, recognize only those two YAML forms plus service-clear `.schema.json` sidecars, require each service's plain `clear/application.yaml`, and return targets sorted by service, color, namespace.
+使用 `os.ReadDir` 和 `DirEntry.Type`；扫描的每一级都拒绝符号链接。service/color/namespace 路径段只接受 `^[A-Za-z0-9][A-Za-z0-9._-]*$`，保留 `_project`，解析时先识别 `.secrets.sops.yaml`，再识别通用 `.yaml` 后缀；除此之外只允许位于服务 clear 目录的 `.schema.json` 辅助文件。每个服务必须存在普通的 `clear/application.yaml`，返回目标按 service、color、namespace 排序。
 
-- [ ] **Step 5: Run scanner tests**
+- [ ] **步骤 5：运行扫描器测试**
 
-Run: `go test ./internal/configcompiler -run 'TestScan' -v`
+运行：`go test ./internal/configcompiler -run 'TestScan' -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 6: Commit source discovery**
+- [ ] **步骤 6：提交源配置发现功能**
 
 ```bash
 git add internal/configcompiler/model.go internal/configcompiler/scanner.go internal/configcompiler/scanner_test.go
@@ -146,21 +146,21 @@ git commit -m "feat(config): discover configuration source tree"
 
 ---
 
-### Task 2: YAML loading, inheritance merge, and compiled payloads
+### 任务 2：YAML 加载、继承合并和编译结果
 
-**Files:**
-- Create: `internal/configcompiler/loader.go`
-- Create: `internal/configcompiler/merge.go`
-- Create: `internal/configcompiler/compiler.go`
-- Create: `internal/configcompiler/compiler_test.go`
-- Modify: `go.mod`
-- Modify: `go.sum`
+**文件：**
+- 新建：`internal/configcompiler/loader.go`
+- 新建：`internal/configcompiler/merge.go`
+- 新建：`internal/configcompiler/compiler.go`
+- 新建：`internal/configcompiler/compiler_test.go`
+- 修改：`go.mod`
+- 修改：`go.sum`
 
-**Interfaces:**
-- Consumes: `SourceProject.Targets`, `SourceProject.Layers`, `configdist.Encode`, `configdist.Checksum`.
-- Produces: `Decryptor`, `Document`, `EffectiveConfig`, `CompiledProject`, `Compile`.
+**接口关系：**
+- 依赖：`SourceProject.Targets`、`SourceProject.Layers`、`configdist.Encode`、`configdist.Checksum`。
+- 产出：`Decryptor`、`Document`、`EffectiveConfig`、`CompiledProject`、`Compile`。
 
-Create the shared compiler-test helpers in `compiler_test.go`:
+在 `compiler_test.go` 中创建编译器测试共用的辅助类型和函数：
 
 ```go
 type rejectSecrets struct{}
@@ -175,9 +175,9 @@ func (d staticDecryptor) Decrypt(context.Context, string) ([]byte, error)
 func scanFixture(t *testing.T, files map[string]string) *SourceProject
 ```
 
-`rejectSecrets.Decrypt` returns a fixed test error, `staticDecryptor.Decrypt` returns a clone of its content, and `scanFixture` composes `writeProjectTree`, `testProjectScope`, and `Scan`, failing the test immediately on scan errors.
+`rejectSecrets.Decrypt` 返回固定测试错误；`staticDecryptor.Decrypt` 返回其内容的副本；`scanFixture` 组合 `writeProjectTree`、`testProjectScope` 和 `Scan`，一旦扫描失败就立即终止测试。
 
-- [ ] **Step 1: Write failing merge and compile tests**
+- [ ] **步骤 1：编写会失败的合并与编译测试**
 
 ```go
 func TestCompileMergesMapsAndReplacesScalarsAndArrays(t *testing.T) {
@@ -224,13 +224,13 @@ func TestCompileInvalidSecretYAMLDoesNotLeakDecryptedContent(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run compiler tests and verify failure**
+- [ ] **步骤 2：运行编译器测试并确认失败**
 
-Run: `go test ./internal/configcompiler -run 'TestCompile' -v`
+运行：`go test ./internal/configcompiler -run 'TestCompile' -v`
 
-Expected: FAIL because loading and compilation do not exist.
+预期：失败，因为加载和编译逻辑尚不存在。
 
-- [ ] **Step 3: Define exact compilation interfaces**
+- [ ] **步骤 3：定义明确的编译接口**
 
 ```go
 var (
@@ -265,13 +265,13 @@ func Compile(ctx context.Context, source *SourceProject, decryptor Decryptor) (*
 func (p *CompiledProject) Config(target Target) (EffectiveConfig, bool)
 ```
 
-Sensitive paths use RFC 6901 JSON pointers, not dotted strings, so keys cannot make redaction ambiguous.
+敏感路径使用 RFC 6901 JSON Pointer，不使用点号路径，避免配置键本身使脱敏路径产生歧义。
 
-- [ ] **Step 4: Implement YAML normalization and merge rules**
+- [ ] **步骤 4：实现 YAML 规范化和合并规则**
 
-Read plain files with `os.ReadFile`; decrypt secret files only through `Decryptor`. Decode using `github.com/goccy/go-yaml` into `map[string]any`, normalize nested mappings to `map[string]any`, reject non-object roots and duplicate YAML keys, and retain `nil` as a value rather than interpreting it as deletion. Do not wrap raw parser errors because they may embed source lines; return the fixed error class plus file path and only safely extracted line/column metadata.
+普通文件通过 `os.ReadFile` 读取；密钥文件只能通过 `Decryptor` 解密。使用 `github.com/goccy/go-yaml` 解码为 `map[string]any`，将嵌套映射统一规范化为 `map[string]any`，拒绝非对象根节点和重复 YAML 键，并将 `nil` 保留为普通值而不是解释为删除操作。原始解析错误可能包含源文件内容，因此不得直接包装；只返回固定错误类型、文件路径，以及能够安全提取的行列信息。
 
-Implement:
+实现以下函数：
 
 ```go
 func loadPlain(path string) (Document, error)
@@ -281,23 +281,23 @@ func overlay(base, higher Document) (Document, error)
 func collectLeafPointers(value map[string]any) map[string]struct{}
 ```
 
-`mergeDisjoint` rejects duplicate leaf pointers. `overlay` recursively merges map/map, fully replaces scalar/scalar and slice/slice, and returns `ErrTypeConflict` for map/scalar, scalar/map, slice/scalar, or scalar/slice changes. Deep-clone all inserted maps and slices so compiled targets do not share mutable collections.
+`mergeDisjoint` 拒绝重复的叶子 JSON Pointer。`overlay` 对 map/map 递归合并，对标量/标量和 slice/slice 整体覆盖；遇到 map/标量、标量/map、slice/标量或标量/slice 的跨层变化时返回 `ErrTypeConflict`。所有写入结果的 map 和 slice 都必须深拷贝，确保不同编译目标不会共享可变集合。
 
-- [ ] **Step 5: Build deterministic payloads and checksums**
+- [ ] **步骤 5：生成确定性的配置值和校验和**
 
-For every sorted target, load project clear, service clear, and service color layers in order; union sensitive paths conservatively across all contributing secret documents; encode with `configdist.Encode`; and fill SHA-256 using `configdist.Checksum`. A color equal to `clear` must not apply the service-clear layer twice.
+对于每个已经排序的目标，依次加载项目 clear、服务 clear 和服务 color 层；对所有参与合并的密钥文档取敏感路径并集；使用 `configdist.Encode` 编码，并通过 `configdist.Checksum` 填充 SHA-256。目标 color 为 `clear` 时，服务 clear 层不能重复应用。
 
-- [ ] **Step 6: Run compiler tests and dependency cleanup**
+- [ ] **步骤 6：运行编译器测试并整理依赖**
 
-Run: `go test ./internal/configcompiler -run 'TestCompile' -v`
+运行：`go test ./internal/configcompiler -run 'TestCompile' -v`
 
-Expected: PASS.
+预期：通过。
 
-Run: `go mod tidy`
+运行：`go mod tidy`
 
-Expected: `github.com/goccy/go-yaml v1.19.2` moves to the direct requirement block because it is already present at that version.
+预期：项目已经间接使用 `github.com/goccy/go-yaml v1.19.2`，执行后它被移动到直接依赖区域，版本保持不变。
 
-- [ ] **Step 7: Commit deterministic compilation**
+- [ ] **步骤 7：提交确定性编译实现**
 
 ```bash
 git add internal/configcompiler go.mod go.sum
@@ -306,17 +306,17 @@ git commit -m "feat(config): compile effective configuration payloads"
 
 ---
 
-### Task 3: SOPS command decryptor
+### 任务 3：SOPS 命令解密器
 
-**Files:**
-- Create: `internal/configcompiler/sops.go`
-- Create: `internal/configcompiler/sops_test.go`
+**文件：**
+- 新建：`internal/configcompiler/sops.go`
+- 新建：`internal/configcompiler/sops_test.go`
 
-**Interfaces:**
-- Consumes: `Decryptor`.
-- Produces: `SOPSDecryptor`, which satisfies `Decryptor`.
+**接口关系：**
+- 依赖：`Decryptor`。
+- 产出：实现 `Decryptor` 的 `SOPSDecryptor`。
 
-- [ ] **Step 1: Write failing command-construction and redaction tests**
+- [ ] **步骤 1：编写会失败的命令构造和防泄漏测试**
 
 ```go
 func TestSOPSDecryptorReturnsStdoutWithoutWritingItToErrors(t *testing.T) {
@@ -334,9 +334,9 @@ func TestSOPSDecryptorErrorDoesNotContainPlaintext(t *testing.T) {
 }
 ```
 
-Use the standard Go helper-process pattern so the test does not require a locally installed SOPS binary.
+使用标准 Go 辅助进程测试模式，使测试不依赖本机安装 SOPS 二进制程序。
 
-Define both helpers in `sops_test.go`:
+在 `sops_test.go` 中定义以下辅助函数：
 
 ```go
 func helperSOPSBinary(t *testing.T) string
@@ -344,15 +344,15 @@ func failingHelperSOPSBinary(t *testing.T, forbidden string) string
 func TestSOPSHelperProcess(t *testing.T)
 ```
 
-Each helper sets a test marker with `t.Setenv`, writes an executable wrapper under `t.TempDir()` that invokes `os.Args[0] -test.run=^TestSOPSHelperProcess$ -- "$@"`, and returns the wrapper path. `TestSOPSHelperProcess` returns normally unless the marker is set; in helper mode it asserts the exact `decrypt --input-type yaml --output-type yaml <path>` arguments after `--`, then writes either fixture plaintext to stdout and exits zero or the forbidden value to stderr and exits nonzero. The production error must expose neither stream.
+每个辅助函数通过 `t.Setenv` 设置测试标记，在 `t.TempDir()` 下写入一个可执行包装脚本。该脚本执行 `os.Args[0] -test.run=^TestSOPSHelperProcess$ -- "$@"`，辅助函数返回脚本路径。未设置标记时，`TestSOPSHelperProcess` 正常返回；处于辅助进程模式时，它断言 `--` 后面的参数严格为 `decrypt --input-type yaml --output-type yaml <path>`，然后选择向 stdout 写入测试明文并以 0 退出，或者向 stderr 写入禁止泄露的值并以非 0 退出。生产错误不得暴露任一输出流的内容。
 
-- [ ] **Step 2: Run SOPS tests and verify failure**
+- [ ] **步骤 2：运行 SOPS 测试并确认失败**
 
-Run: `go test ./internal/configcompiler -run 'TestSOPSDecryptor' -v`
+运行：`go test ./internal/configcompiler -run 'TestSOPSDecryptor' -v`
 
-Expected: FAIL because `SOPSDecryptor` does not exist.
+预期：失败，因为 `SOPSDecryptor` 尚不存在。
 
-- [ ] **Step 3: Implement in-memory SOPS decryption**
+- [ ] **步骤 3：实现仅在内存中进行的 SOPS 解密**
 
 ```go
 type SOPSDecryptor struct {
@@ -378,15 +378,15 @@ func (d SOPSDecryptor) Decrypt(ctx context.Context, path string) ([]byte, error)
 }
 ```
 
-Do not include stdout or stderr in returned errors. Preserve the caller environment so `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, or future KMS credentials work without package-specific handling.
+返回错误时不得包含 stdout 或 stderr。保留调用方环境，使 `SOPS_AGE_KEY`、`SOPS_AGE_KEY_FILE` 或未来的 KMS 凭证无需包级特殊处理即可生效。
 
-- [ ] **Step 4: Run SOPS and compiler tests**
+- [ ] **步骤 4：运行 SOPS 和编译器测试**
 
-Run: `go test ./internal/configcompiler -run 'TestSOPSDecryptor|TestCompile' -v`
+运行：`go test ./internal/configcompiler -run 'TestSOPSDecryptor|TestCompile' -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 5: Commit SOPS integration**
+- [ ] **步骤 5：提交 SOPS 集成**
 
 ```bash
 git add internal/configcompiler/sops.go internal/configcompiler/sops_test.go
@@ -395,28 +395,28 @@ git commit -m "feat(config): decrypt SOPS source fragments"
 
 ---
 
-### Task 4: Optional per-service JSON Schema validation
+### 任务 4：可选的服务级 JSON Schema 校验
 
-**Files:**
-- Modify: `internal/configcompiler/scanner.go`
-- Create: `internal/configcompiler/schema.go`
-- Create: `internal/configcompiler/schema_test.go`
-- Modify: `go.mod`
-- Modify: `go.sum`
+**文件：**
+- 修改：`internal/configcompiler/scanner.go`
+- 新建：`internal/configcompiler/schema.go`
+- 新建：`internal/configcompiler/schema_test.go`
+- 修改：`go.mod`
+- 修改：`go.sum`
 
-**Interfaces:**
-- Consumes: `SourceService.Schemas`, `CompiledProject.Configs`.
-- Produces: `ValidateSchemas`.
+**接口关系：**
+- 依赖：`SourceService.Schemas`、`CompiledProject.Configs`。
+- 产出：`ValidateSchemas`。
 
-- [ ] **Step 1: Add the schema dependency at the reviewed version**
+- [ ] **步骤 1：按已审核版本增加 schema 依赖**
 
-Run: `go get github.com/santhosh-tekuri/jsonschema/v6@v6.0.3`
+运行：`go get github.com/santhosh-tekuri/jsonschema/v6@v6.0.3`
 
-Expected: `go.mod` adds the v6 module as a direct requirement.
+预期：`go.mod` 将该 v6 模块加入直接依赖。
 
-- [ ] **Step 2: Write failing optional-schema tests**
+- [ ] **步骤 2：编写会失败的可选 schema 测试**
 
-Schema convention is `service/clear/<namespace>.schema.json`; it validates the final effective document for every color of that service and namespace.
+Schema 文件约定为 `service/clear/<namespace>.schema.json`；它校验该服务、该 namespace 下每一种 color 的最终有效配置。
 
 ```go
 func TestValidateSchemasChecksEveryColor(t *testing.T) {
@@ -457,13 +457,13 @@ func TestValidateSchemasErrorDoesNotLeakInstanceValue(t *testing.T) {
 }
 ```
 
-- [ ] **Step 3: Run schema tests and verify failure**
+- [ ] **步骤 3：运行 schema 测试并确认失败**
 
-Run: `go test ./internal/configcompiler -run 'TestValidateSchemas' -v`
+运行：`go test ./internal/configcompiler -run 'TestValidateSchemas' -v`
 
-Expected: FAIL because schema validation does not exist.
+预期：失败，因为 schema 校验尚不存在。
 
-- [ ] **Step 4: Implement offline file-only schema validation**
+- [ ] **步骤 4：实现仅允许本地文件的离线 schema 校验**
 
 ```go
 var ErrSchemaValidation = errors.New("configuration schema validation failed")
@@ -471,19 +471,19 @@ var ErrSchemaValidation = errors.New("configuration schema validation failed")
 func ValidateSchemas(source *SourceProject, compiled *CompiledProject) error
 ```
 
-Compile each sidecar with `jsonschema.NewCompiler()` and `Compiler.Compile(fileURL)`, validate the corresponding `EffectiveConfig.Data` with `Schema.Validate`, and report only target identity plus schema/instance locations and failed keyword. Never wrap or print a raw validation error because it may include the instance value. Allow the standard `$schema` dialect identifier, but reject non-local HTTP/HTTPS `$ref` values so validation is deterministic and works offline; local `$ref` files must remain within the project root after `filepath.EvalSymlinks` and `filepath.Rel` checks.
+使用 `jsonschema.NewCompiler()` 和 `Compiler.Compile(fileURL)` 编译每个 schema 辅助文件，通过 `Schema.Validate` 校验对应的 `EffectiveConfig.Data`。错误只报告目标标识、schema/实例位置和失败关键字；原始校验错误可能包含实例值，因此不得直接包装或输出。允许标准 `$schema` 方言标识，但拒绝指向非本地 HTTP/HTTPS 地址的 `$ref`，确保校验确定且可离线执行。本地 `$ref` 文件经过 `filepath.EvalSymlinks` 和 `filepath.Rel` 检查后必须仍位于项目根目录内。
 
-- [ ] **Step 5: Run schema and compiler tests**
+- [ ] **步骤 5：运行 schema 和编译器测试**
 
-Run: `go test ./internal/configcompiler -run 'TestValidateSchemas|TestCompile' -v`
+运行：`go test ./internal/configcompiler -run 'TestValidateSchemas|TestCompile' -v`
 
-Expected: PASS.
+预期：通过。
 
-Run: `go mod tidy`
+运行：`go mod tidy`
 
-Expected: dependency files are stable and contain `github.com/santhosh-tekuri/jsonschema/v6 v6.0.3`.
+预期：依赖文件保持稳定，并包含 `github.com/santhosh-tekuri/jsonschema/v6 v6.0.3`。
 
-- [ ] **Step 6: Commit schema support**
+- [ ] **步骤 6：提交 schema 支持**
 
 ```bash
 git add internal/configcompiler/scanner.go internal/configcompiler/schema.go internal/configcompiler/schema_test.go go.mod go.sum
@@ -492,17 +492,17 @@ git commit -m "feat(config): validate effective config schemas"
 
 ---
 
-### Task 5: Redacted human rendering
+### 任务 5：面向人工查看的脱敏渲染
 
-**Files:**
-- Create: `internal/configcompiler/render.go`
-- Create: `internal/configcompiler/render_test.go`
+**文件：**
+- 新建：`internal/configcompiler/render.go`
+- 新建：`internal/configcompiler/render_test.go`
 
-**Interfaces:**
-- Consumes: `EffectiveConfig.Data`, `EffectiveConfig.SensitivePaths`.
-- Produces: `RenderRedactedYAML`.
+**接口关系：**
+- 依赖：`EffectiveConfig.Data`、`EffectiveConfig.SensitivePaths`。
+- 产出：`RenderRedactedYAML`。
 
-- [ ] **Step 1: Write failing redaction tests**
+- [ ] **步骤 1：编写会失败的脱敏测试**
 
 ```go
 func TestRenderRedactedYAMLNeverShowsSecretValues(t *testing.T) {
@@ -522,28 +522,28 @@ func TestRenderRedactedYAMLNeverShowsSecretValues(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run render tests and verify failure**
+- [ ] **步骤 2：运行渲染测试并确认失败**
 
-Run: `go test ./internal/configcompiler -run 'TestRenderRedactedYAML' -v`
+运行：`go test ./internal/configcompiler -run 'TestRenderRedactedYAML' -v`
 
-Expected: FAIL because rendering does not exist.
+预期：失败，因为渲染功能尚不存在。
 
-- [ ] **Step 3: Implement clone-first redaction**
+- [ ] **步骤 3：实现先克隆后脱敏**
 
 ```go
 func RenderRedactedYAML(effective EffectiveConfig) ([]byte, error)
 func redactPointer(root map[string]any, pointer string) error
 ```
 
-Deep-clone the data, replace every sensitive leaf with the literal `<redacted>`, sort keys through a deterministic intermediate JSON round trip, then encode YAML. Missing or malformed sensitive pointers are errors because silently leaving a secret visible is unsafe. Do not add an unredacted rendering API or CLI switch.
+先深拷贝数据，将每个敏感叶子值替换为字面量 `<redacted>`，通过确定性的中间 JSON 往返过程对键排序，然后编码为 YAML。敏感 Pointer 缺失或格式错误时必须报错，因为静默保留可见密钥是不安全的。不得增加未脱敏渲染 API 或 CLI 开关。
 
-- [ ] **Step 4: Run render and compiler tests**
+- [ ] **步骤 4：运行渲染和编译器测试**
 
-Run: `go test ./internal/configcompiler -run 'TestRenderRedactedYAML|TestCompile' -v`
+运行：`go test ./internal/configcompiler -run 'TestRenderRedactedYAML|TestCompile' -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 5: Commit redacted rendering**
+- [ ] **步骤 5：提交脱敏渲染实现**
 
 ```bash
 git add internal/configcompiler/render.go internal/configcompiler/render_test.go
@@ -552,18 +552,18 @@ git commit -m "feat(config): render redacted effective configs"
 
 ---
 
-### Task 6: Immutable release publication and rollback
+### 任务 6：不可变 release 发布和回滚
 
-**Files:**
-- Create: `internal/configpublisher/publisher.go`
-- Create: `internal/configpublisher/publisher_test.go`
-- Create: `internal/configpublisher/testutil_test.go`
+**文件：**
+- 新建：`internal/configpublisher/publisher.go`
+- 新建：`internal/configpublisher/publisher_test.go`
+- 新建：`internal/configpublisher/testutil_test.go`
 
-**Interfaces:**
-- Consumes: `configcompiler.CompiledProject`, `configdist.Manifest`, key builders, deterministic encoding, and checksums.
-- Produces: `configpublisher.Publisher`, `Publisher.Publish`, `Publisher.Rollback`, `ErrReleaseConflict`, `ErrConcurrentPublish`, `ErrInvalidExistingRelease`.
+**接口关系：**
+- 依赖：`configcompiler.CompiledProject`、`configdist.Manifest`、键构造函数、确定性编码和校验和。
+- 产出：`configpublisher.Publisher`、`Publisher.Publish`、`Publisher.Rollback`、`ErrReleaseConflict`、`ErrConcurrentPublish`、`ErrInvalidExistingRelease`。
 
-Create `testutil_test.go` with these exact fixture helpers:
+创建 `testutil_test.go`，定义以下测试辅助项：
 
 ```go
 const (
@@ -580,9 +580,9 @@ func getManifest(t *testing.T, client *clientv3.Client, scope configdist.Project
 func activateFixture(t *testing.T, client *clientv3.Client, scope configdist.ProjectScope, releaseID string)
 ```
 
-Reuse the isolated embedded-etcd pattern from `registry/etcd/testutil_test.go`. `compiledProjectFixture` returns two deterministic targets with matching payload checksums; getters require exactly one key/value and decode through `configdist`; `activateFixture` writes only the explicitly provided scope's active key.
+复用 `registry/etcd/testutil_test.go` 中隔离的嵌入式 etcd 模式。`compiledProjectFixture` 返回两个确定性目标，配置值与校验和必须匹配；读取辅助函数要求目标键恰好只有一个值，并通过 `configdist` 解码；`activateFixture` 只写入显式传入作用域的 active 键。
 
-- [ ] **Step 1: Write failing complete-publish tests with embedded etcd**
+- [ ] **步骤 1：使用嵌入式 etcd 编写会失败的完整发布测试**
 
 ```go
 func TestPublishWritesCompleteReleaseBeforeActivating(t *testing.T) {
@@ -611,7 +611,7 @@ func TestPublishFailureLeavesActiveUnchanged(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Write failing immutability, concurrency, idempotency, and rollback tests**
+- [ ] **步骤 2：编写会失败的不可变性、并发、幂等和回滚测试**
 
 ```go
 func TestPublishRejectsDifferentPayloadAtExistingReleaseKey(t *testing.T)
@@ -622,15 +622,15 @@ func TestRollbackRejectsMissingOrCorruptRelease(t *testing.T)
 func TestReleaseConflictErrorDoesNotContainPayload(t *testing.T)
 ```
 
-The concurrency test pauses publication after its initial active read, changes active through a second client, resumes publication, and asserts `ErrConcurrentPublish` plus preservation of the second client's value.
+并发测试在发布器首次读取 active 后暂停，通过第二个客户端修改 active，再恢复发布；测试需要断言返回 `ErrConcurrentPublish`，并且第二个客户端写入的值仍被保留。
 
-- [ ] **Step 3: Run publisher tests and verify failure**
+- [ ] **步骤 3：运行发布器测试并确认失败**
 
-Run: `go test ./internal/configpublisher -v`
+运行：`go test ./internal/configpublisher -v`
 
-Expected: FAIL because the publisher package does not exist.
+预期：失败，因为发布器包尚不存在。
 
-- [ ] **Step 4: Implement immutable, idempotent entry writes**
+- [ ] **步骤 4：实现不可变且幂等的条目写入**
 
 ```go
 var (
@@ -649,21 +649,21 @@ func (p *Publisher) Publish(ctx context.Context, compiled *configcompiler.Compil
 func (p *Publisher) Rollback(ctx context.Context, scope configdist.ProjectScope, releaseID string) error
 ```
 
-Before contacting etcd, `Publish` validates the project scope, full release ID, non-empty unique target set, deterministic payload bytes, declared checksum, and manifest sort order; any failure returns without writing a key. Then read `active` and retain both presence and `ModRevision`. For each payload, use an etcd transaction: if `Version(key) == 0`, put; otherwise get and require byte-for-byte equality. Write the manifest last using the same immutable rule. Verify the manifest and every listed checksum by reading from etcd before activation. `beforeActivate`, when non-nil, runs immediately before the activation transaction and exists only to make the concurrent-CAS test deterministic.
+连接 etcd 之前，`Publish` 先校验项目作用域、完整 release ID、非空且不重复的目标集合、确定性配置字节、声明的校验和以及 manifest 排序；任何失败都直接返回，不写入任何键。随后读取 `active`，同时保留其是否存在和 `ModRevision`。每份配置值都通过 etcd 事务写入：若 `Version(key) == 0` 则写入，否则读取现有值并要求逐字节相同。manifest 最后写入，并遵循相同的不可变规则。激活前再次从 etcd 读取并验证 manifest 及其列出的每个校验和。`beforeActivate` 非 nil 时在激活事务前立即执行，只用于使并发 CAS 测试具有确定性。
 
-- [ ] **Step 5: Implement compare-and-swap activation and rollback**
+- [ ] **步骤 5：实现 CAS 激活和回滚**
 
-For first publication compare `Version(active) == 0`; otherwise compare `ModRevision(active)` with the revision captured before release writes. The transaction performs exactly one `Put(active, releaseID)` on success. Return `ErrConcurrentPublish` when comparison fails.
+首次发布比较 `Version(active) == 0`；否则，将 `ModRevision(active)` 与写 release 之前捕获的 revision 比较。比较成功后，事务只执行一次 `Put(active, releaseID)`；比较失败则返回 `ErrConcurrentPublish`。
 
-`Rollback` reads and validates the target manifest and all payload checksums first, captures current active revision, then performs the same CAS update. Rollback never copies or rewrites release entries.
+`Rollback` 先读取并验证目标 manifest 及全部配置校验和，再捕获当前 active revision，并执行相同的 CAS 更新。回滚不复制也不重写任何 release 条目。
 
-- [ ] **Step 6: Run publisher tests under the race detector**
+- [ ] **步骤 6：在竞态检测器下运行发布器测试**
 
-Run: `go test -race ./internal/configpublisher -v`
+运行：`go test -race ./internal/configpublisher -v`
 
-Expected: PASS with no race reports.
+预期：通过，且无数据竞态报告。
 
-- [ ] **Step 7: Commit publication and rollback**
+- [ ] **步骤 7：提交发布和回滚实现**
 
 ```bash
 git add internal/configpublisher
@@ -672,19 +672,19 @@ git commit -m "feat(config): publish immutable etcd releases"
 
 ---
 
-### Task 7: `configctl` CLI and end-to-end flow
+### 任务 7：`configctl` CLI 和端到端流程
 
-**Files:**
-- Create: `cmd/configctl/main.go`
-- Create: `cmd/configctl/app.go`
-- Create: `cmd/configctl/app_test.go`
-- Create: `cmd/configctl/testutil_test.go`
+**文件：**
+- 新建：`cmd/configctl/main.go`
+- 新建：`cmd/configctl/app.go`
+- 新建：`cmd/configctl/app_test.go`
+- 新建：`cmd/configctl/testutil_test.go`
 
-**Interfaces:**
-- Consumes: `configcompiler.Scan`, `Compile`, `ValidateSchemas`, `RenderRedactedYAML`, `SOPSDecryptor`; `configpublisher.Publisher`.
-- Produces: `configctl validate`, `configctl render`, `configctl publish`, `configctl rollback`.
+**接口关系：**
+- 依赖：`configcompiler.Scan`、`Compile`、`ValidateSchemas`、`RenderRedactedYAML`、`SOPSDecryptor`，以及 `configpublisher.Publisher`。
+- 产出：`configctl validate`、`configctl render`、`configctl publish`、`configctl rollback`。
 
-Create these test helpers in `cmd/configctl/testutil_test.go`:
+在 `cmd/configctl/testutil_test.go` 中创建以下测试辅助项：
 
 ```go
 const (
@@ -703,9 +703,9 @@ func newRuntimeClient(t *testing.T, endpoints []string, service, color, namespac
 func outputString(t *testing.T, writer io.Writer) string
 ```
 
-`newTestApplication` captures stdout/stderr in `bytes.Buffer` values, injects a fixture decryptor and fixed clock, and fails on unexpected etcd construction. `fixtureRoot` contains valid clear/blue documents plus a test encrypted fragment whose decryptor returns `actual-secret`. `publishingFixtureRoot` creates the end-to-end source tree and `writePublishedVersion` atomically rewrites only its plain version field. `newPublishingTestApplication` starts embedded etcd, permits its loopback HTTP endpoints through an explicit test-only endpoint validator injection, and registers cleanup. Argument helpers always include the full project scope; `newRuntimeClient` uses the same scope and a unique cache path and registers `Close`; `outputString` asserts the writer is a `*bytes.Buffer` before returning its text.
+`newTestApplication` 使用 `bytes.Buffer` 捕获 stdout/stderr，注入测试解密器和固定时钟，并在意外构造 etcd 客户端时使测试失败。`fixtureRoot` 包含合法的 clear/blue 文档，以及解密后返回 `actual-secret` 的测试密文片段。`publishingFixtureRoot` 创建端到端源目录树；`writePublishedVersion` 只原子改写其中的普通 version 字段。`newPublishingTestApplication` 启动嵌入式 etcd，通过显式注入的测试 endpoint 校验器允许 loopback HTTP 地址，并注册清理逻辑。参数辅助函数始终包含完整项目作用域；`newRuntimeClient` 使用相同作用域和唯一缓存路径，并注册 `Close`；`outputString` 先断言 writer 是 `*bytes.Buffer`，再返回其文本。
 
-- [ ] **Step 1: Write failing validate and render command tests**
+- [ ] **步骤 1：编写会失败的 validate 和 render 命令测试**
 
 ```go
 func TestValidateDoesNotConstructEtcdClient(t *testing.T) {
@@ -733,7 +733,7 @@ func TestRenderPrintsOnlyRedactedConfiguration(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Write failing publish/rollback end-to-end test**
+- [ ] **步骤 2：编写会失败的 publish/rollback 端到端测试**
 
 ```go
 func TestPublishThenRollbackChangesWhatRuntimeClientLoads(t *testing.T) {
@@ -751,13 +751,13 @@ func TestPublishThenRollbackChangesWhatRuntimeClientLoads(t *testing.T) {
 }
 ```
 
-- [ ] **Step 3: Run command tests and verify failure**
+- [ ] **步骤 3：运行命令测试并确认失败**
 
-Run: `go test ./cmd/configctl -v`
+运行：`go test ./cmd/configctl -v`
 
-Expected: FAIL because the command does not exist.
+预期：失败，因为命令尚不存在。
 
-- [ ] **Step 4: Implement a thin injectable command application**
+- [ ] **步骤 4：实现轻量且可注入依赖的命令应用**
 
 ```go
 type application struct {
@@ -785,29 +785,29 @@ func (a *application) runPublish(ctx context.Context, args []string) error
 func (a *application) runRollback(ctx context.Context, args []string) error
 ```
 
-Use one `flag.FlagSet` per subcommand. Common source flags are `--root`, `--env`, `--cluster`, `--company`, and `--project`. Render adds `--service`, `--color` defaulting to `clear`, and `--namespace` defaulting to `application`. Publish requires `--release-id` matching `^[0-9a-f]{40}([0-9a-f]{24})?$`. Rollback requires the same release ID format.
+每个子命令使用独立的 `flag.FlagSet`。公共源配置参数为 `--root`、`--env`、`--cluster`、`--company`、`--project`。Render 额外提供 `--service`、默认值为 `clear` 的 `--color`，以及默认值为 `application` 的 `--namespace`。Publish 要求 `--release-id` 匹配 `^[0-9a-f]{40}([0-9a-f]{24})?$`；Rollback 使用相同 release ID 格式。
 
-Etcd flags are `--endpoints`, `--cacert`, `--cert`, and `--key`; credentials come from `ETCD_USERNAME` and `ETCD_PASSWORD`, never a password flag. Require cert/key together, build `tls.Config` with a non-empty trusted CA, and reject etcd endpoints that are not `https://` outside tests.
+Etcd 参数为 `--endpoints`、`--cacert`、`--cert`、`--key`；用户名和密码只从 `ETCD_USERNAME`、`ETCD_PASSWORD` 获取，不提供密码命令行参数。cert/key 必须同时提供，使用非空可信 CA 构造 `tls.Config`；除测试外，拒绝不是 `https://` 的 etcd endpoint。
 
-- [ ] **Step 5: Wire each command without leaking payloads**
+- [ ] **步骤 5：连接各命令流程且不泄露配置值**
 
-`validate`: scan, compile, schema-validate, and print target counts only.
+`validate`：扫描、编译并执行 schema 校验，只输出目标数量。
 
-`render`: perform the same steps, select one exact target, and write only `RenderRedactedYAML`.
+`render`：执行相同步骤，选择一个精确目标，只输出 `RenderRedactedYAML` 的结果。
 
-`publish`: perform the same steps, create etcd, publish, and print project identity plus release ID only.
+`publish`：执行相同步骤，创建 etcd 客户端并发布，只输出项目标识和 release ID。
 
-`rollback`: create etcd, verify/activate the target release, and print project identity plus release ID only.
+`rollback`：创建 etcd 客户端，验证并激活目标 release，只输出项目标识和 release ID。
 
-`main` installs `SOPSDecryptor{Binary: "sops"}`, real etcd construction, `time.Now`, signal-cancelable context, and exits with code 0 for success, 2 for usage errors, and 1 for validation/publish errors.
+`main` 注入 `SOPSDecryptor{Binary: "sops"}`、真实 etcd 构造函数、`time.Now` 和可由系统信号取消的 context。成功退出码为 0，参数用法错误为 2，校验或发布错误为 1。
 
-- [ ] **Step 6: Run command and end-to-end tests**
+- [ ] **步骤 6：运行命令和端到端测试**
 
-Run: `go test -race ./cmd/configctl -v`
+运行：`go test -race ./cmd/configctl -v`
 
-Expected: PASS with no race reports and no secret values in captured stdout/stderr.
+预期：通过，无数据竞态报告，捕获的 stdout/stderr 中不包含密钥值。
 
-- [ ] **Step 7: Commit the CLI**
+- [ ] **步骤 7：提交 CLI 实现**
 
 ```bash
 git add cmd/configctl
@@ -816,22 +816,22 @@ git commit -m "feat(config): add configctl release command"
 
 ---
 
-### Task 8: Publisher documentation and complete verification
+### 任务 8：发布器文档和完整验证
 
-**Files:**
-- Create: `cmd/configctl/README.md`
-- Modify: `config/etcd/README.md`
-- Modify: `config/README.md`
-- Modify: `README.md`
-- Test: `internal/configcompiler/*_test.go`
-- Test: `internal/configpublisher/*_test.go`
-- Test: `cmd/configctl/*_test.go`
+**文件：**
+- 新建：`cmd/configctl/README.md`
+- 修改：`config/etcd/README.md`
+- 修改：`config/README.md`
+- 修改：`README.md`
+- 测试：`internal/configcompiler/*_test.go`
+- 测试：`internal/configpublisher/*_test.go`
+- 测试：`cmd/configctl/*_test.go`
 
-**Interfaces:**
-- Consumes: all compiler, publisher, command, and runtime functionality.
-- Produces: an operator-facing repository layout and command guide plus complete verification evidence.
+**接口关系：**
+- 依赖：全部编译器、发布器、命令行和运行时功能。
+- 产出：面向运维人员的仓库布局与命令指南，以及完整验证证据。
 
-- [ ] **Step 1: Add CLI usage examples as command-parser tests**
+- [ ] **步骤 1：将 CLI 用法示例写成命令解析测试**
 
 ```go
 func TestHelpListsAllSubcommands(t *testing.T) {
@@ -844,41 +844,41 @@ func TestHelpListsAllSubcommands(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run help test**
+- [ ] **步骤 2：运行帮助信息测试**
 
-Run: `go test ./cmd/configctl -run TestHelpListsAllSubcommands -v`
+运行：`go test ./cmd/configctl -run TestHelpListsAllSubcommands -v`
 
-Expected: PASS.
+预期：通过。
 
-- [ ] **Step 3: Document source layout and operational workflow**
+- [ ] **步骤 3：记录源配置布局和运维流程**
 
-`cmd/configctl/README.md` must include: directory tree, `{}` marker examples, namespace and secret filename rules, `.sops.yaml`/age setup, exact merge examples, optional schema sidecar convention, all four commands, environment-based etcd credentials, mTLS requirements, atomic release behavior, rollback, and explicit statements that render is always redacted and CI selection is independent of the command. Include concrete values for all three key classes: raw SHA text at `active`, a JSON manifest at `releases/<sha>/manifest`, and deterministic effective-config JSON at `releases/<sha>/<service>/<color>/<namespace>`. Define the future push-trigger contract without choosing a vendor: checkout the exact pushed commit, inject the SOPS identity and etcd credentials from protected CI secrets, run `configctl validate`, then `configctl publish --release-id <full-commit-sha>`; any nonzero exit leaves `active` unchanged and fails the job.
+`cmd/configctl/README.md` 必须包括：目录树、`{}` 标记示例、namespace 和密钥文件命名规则、`.sops.yaml`/age 配置、准确的合并示例、可选 schema 辅助文件约定、四个命令、通过环境变量传入 etcd 凭证、mTLS 要求、原子 release 行为、回滚，以及“render 始终脱敏”和“CI 选型与命令无关”的明确说明。还要给出三类键的具体值示例：`active` 保存原始 SHA 文本，`releases/<sha>/manifest` 保存 JSON manifest，`releases/<sha>/<service>/<color>/<namespace>` 保存确定性有效配置 JSON。在不选择 CI 厂商的前提下定义未来 push 触发契约：检出被推送的准确 commit，从受保护 CI 密钥注入 SOPS identity 和 etcd 凭证，先执行 `configctl validate`，再执行 `configctl publish --release-id <full-commit-sha>`；任一命令非 0 退出都不得改变 `active`，并使任务失败。
 
-Cross-link this guide from `config/etcd/README.md`, `config/README.md`, and root `README.md`. Keep runtime initialization in `config/etcd/README.md`; do not duplicate the full publisher guide there.
+在 `config/etcd/README.md`、`config/README.md` 和根目录 `README.md` 中链接该指南。运行时初始化说明保留在 `config/etcd/README.md`，不要在那里重复完整发布器指南。
 
-- [ ] **Step 4: Run focused race tests**
+- [ ] **步骤 4：运行专项竞态测试**
 
-Run: `go test -race ./internal/configdist ./internal/configcompiler ./internal/configpublisher ./config/etcd ./cmd/configctl`
+运行：`go test -race ./internal/configdist ./internal/configcompiler ./internal/configpublisher ./config/etcd ./cmd/configctl`
 
-Expected: PASS with no race reports.
+预期：通过，且无数据竞态报告。
 
-- [ ] **Step 5: Format and tidy**
+- [ ] **步骤 5：格式化并整理依赖**
 
-Run: `gofmt -w internal/configdist/*.go internal/configcompiler/*.go internal/configpublisher/*.go config/config.go config/etcd/*.go cmd/configctl/*.go`
+运行：`gofmt -w internal/configdist/*.go internal/configcompiler/*.go internal/configpublisher/*.go config/config.go config/etcd/*.go cmd/configctl/*.go`
 
-Run: `go mod tidy`
+运行：`go mod tidy`
 
-Run: `git diff --check`
+运行：`git diff --check`
 
-Expected: no formatting diff after a second `gofmt`, no unused module requirements, and no output from `git diff --check`.
+预期：第二次执行 `gofmt` 不产生差异，没有未使用的模块依赖，`git diff --check` 无输出。
 
-- [ ] **Step 6: Run complete repository tests**
+- [ ] **步骤 6：运行完整仓库测试**
 
-Run: `go test ./...`
+运行：`go test ./...`
 
-Expected: PASS for all packages.
+预期：全部包测试通过。
 
-- [ ] **Step 7: Commit publisher documentation and final adjustments**
+- [ ] **步骤 7：提交发布器文档和最终调整**
 
 ```bash
 git add README.md config/README.md config/etcd/README.md cmd/configctl internal/configcompiler internal/configpublisher internal/configdist go.mod go.sum
@@ -887,8 +887,8 @@ git commit -m "docs(config): document GitOps configuration publishing"
 
 ---
 
-## Self-Review Record
+## 自审记录
 
-- **Spec coverage:** §3 directory declaration and namespace union → Task 1; §3.2 deterministic merge/no-delete semantics → Task 2; §4 SOPS + age boundary → Tasks 2–3 and 8; §5.1 three etcd value forms → Tasks 6 and 8; §5.2 validate/render/publish/rollback → Tasks 6–7; §5.3 generic and optional-schema validation → Tasks 1–4; §7 publisher credentials/mTLS → Tasks 7–8; §8 compiler and end-to-end tests → all tasks, especially 6–8.
-- **Placeholder scan:** every fixture/helper referenced by a test has an exact signature and owner; release IDs are full lowercase Git SHAs; no deferred implementation or CI-vendor choice is required.
-- **Type consistency:** this plan consumes the runtime plan's `configdist` types; `CompiledProject.Configs` feeds `Publisher.Publish`; manifest entries identify the same `Target` triplet; `configctl` is a thin adapter and does not duplicate compiler or publisher logic.
+- **设计覆盖：** §3 目录声明和 namespace 并集 → 任务 1；§3.2 确定性合并和不可删除语义 → 任务 2；§4 SOPS + age 边界 → 任务 2–3、8；§5.1 三类 etcd 值结构 → 任务 6、8；§5.2 validate/render/publish/rollback → 任务 6–7；§5.3 通用校验和可选 schema 校验 → 任务 1–4；§7 发布凭证/mTLS → 任务 7–8；§8 编译器和端到端测试 → 全部任务，重点是任务 6–8。
+- **占位项检查：** 测试引用的每个 fixture/辅助函数都有明确签名和所属文件；release ID 都是完整的小写 Git SHA；实施不依赖尚未确定的 CI 厂商。
+- **类型一致性：** 本计划复用运行时计划中的 `configdist` 类型；`CompiledProject.Configs` 作为 `Publisher.Publish` 的输入；manifest 条目使用相同的 `Target` 三元组；`configctl` 只是适配层，不重复编译器或发布器逻辑。
