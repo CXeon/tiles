@@ -55,3 +55,15 @@ type Config interface {
 	// Close 停止监听并释放资源
 	Close(ctx context.Context) error
 }
+
+// Scope 标识一份配置在配置中心中的位置：Env/Cluster/Company/Project 圈定
+// 项目子树，Service/Color/Namespace 圈定具体的服务配置文件。
+type Scope struct {
+	Env       string
+	Cluster   string
+	Company   string
+	Project   string
+	Service   string
+	Color     string
+	Namespace string
+}
