@@ -1,0 +1,85 @@
+package etcd
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/CXeon/tiles/internal/configdist"
+	clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+// remoteSnapshot 是一次远端读取的结果：解码后的不可变快照，加上 active
+// 键响应头携带的 revision，后续 watch 从该 revision 起衔接，不会漏读也
+// 不会重读。
+type remoteSnapshot struct {
+	snapshot       *snapshot
+	activeRevision int64
+}
+
+// remoteStore 封装对配置中心 etcd 集群的只读访问。
+type remoteStore struct {
+	client         *clientv3.Client
+	requestTimeout time.Duration
+}
+
+// newRemoteStore 按已归一化的 cfg 建立 etcd 连接，支持用户名/密码认证与
+// 调用方提供的 mTLS 配置。连接是惰性的，端点不可达等故障会在首次请求
+// 时以错误形式暴露。
+func newRemoteStore(cfg Config) (*remoteStore, error) {
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:   cfg.Endpoints,
+		DialTimeout: cfg.DialTimeout,
+		Username:    cfg.Username,
+		Password:    cfg.Password,
+		TLS:         cfg.TLS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("etcd config: create client: %w", err)
+	}
+	return &remoteStore{client: client, requestTimeout: cfg.RequestTimeout}, nil
+}
+
+// close 关闭底层 etcd 客户端并释放其连接。
+func (s *remoteStore) close() error {
+	return s.client.Close()
+}
+
+// loadCurrent 在 requestTimeout 内读取 scope 当前 active 的 release 配置。
+// 首先以默认的线性一致性读取读取 active 键；active 缺失或值为空、release
+// ID 非法、release 中缺少该 scope 的配置键（ErrConfigMissing）均视为发布
+// 协议错误直接返回。错误文本只包含键路径与 release ID，不携带配置值。
+func (s *remoteStore) loadCurrent(ctx context.Context, scope configdist.RuntimeScope) (remoteSnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.requestTimeout)
+	defer cancel()
+
+	activeKey, err := configdist.ActiveKey(scope.ProjectScope)
+	if err != nil {
+		return remoteSnapshot{}, err
+	}
+	activeResp, err := s.client.Get(ctx, activeKey)
+	if err != nil {
+		return remoteSnapshot{}, fmt.Errorf("etcd config: read active key %q: %w", activeKey, err)
+	}
+	if len(activeResp.Kvs) == 0 || len(activeResp.Kvs[0].Value) == 0 {
+		return remoteSnapshot{}, fmt.Errorf("etcd config: active key %q is missing or empty", activeKey)
+	}
+	releaseID := string(activeResp.Kvs[0].Value)
+
+	configKey, err := configdist.ConfigKey(scope, releaseID)
+	if err != nil {
+		return remoteSnapshot{}, fmt.Errorf("etcd config: release %s referenced by %q: %w", releaseID, activeKey, err)
+	}
+	configResp, err := s.client.Get(ctx, configKey)
+	if err != nil {
+		return remoteSnapshot{}, fmt.Errorf("etcd config: read key %q of release %s: %w", configKey, releaseID, err)
+	}
+	if len(configResp.Kvs) == 0 {
+		return remoteSnapshot{}, fmt.Errorf("%w: key %q in release %s", ErrConfigMissing, configKey, releaseID)
+	}
+	snap, err := newSnapshot(releaseID, configResp.Kvs[0].Value, false, time.Now())
+	if err != nil {
+		return remoteSnapshot{}, fmt.Errorf("etcd config: decode key %q of release %s: %w", configKey, releaseID, err)
+	}
+	return remoteSnapshot{snapshot: snap, activeRevision: activeResp.Header.Revision}, nil
+}

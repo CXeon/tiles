@@ -1,10 +1,19 @@
 package etcd
 
 import (
+	"context"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/CXeon/tiles/config"
+	"github.com/CXeon/tiles/internal/configdist"
+	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
 )
 
 const (
@@ -44,4 +53,114 @@ func writeCacheFixture(t *testing.T, envelope string) string {
 		t.Fatalf("restrict fixture cache file: %v", err)
 	}
 	return path
+}
+
+// freeURL reserves an isolated loopback listen address for an embedded etcd
+// listener. The tiny close/bind race is inherited from the registry/etcd test
+// pattern this helper reuses.
+func freeURL(t *testing.T) url.URL {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+	return url.URL{Scheme: "http", Host: address}
+}
+
+// startEmbeddedEtcd boots a single-node embedded etcd bound to isolated
+// loopback ports and registers its shutdown with t. It returns the client
+// endpoints.
+func startEmbeddedEtcd(t *testing.T) []string {
+	t.Helper()
+
+	clientURL := freeURL(t)
+	peerURL := freeURL(t)
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.Logger = "zap"
+	cfg.LogLevel = "error"
+	cfg.ListenClientUrls = []url.URL{clientURL}
+	cfg.AdvertiseClientUrls = []url.URL{clientURL}
+	cfg.ListenPeerUrls = []url.URL{peerURL}
+	cfg.AdvertisePeerUrls = []url.URL{peerURL}
+	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
+
+	server, err := embed.StartEtcd(cfg)
+	require.NoError(t, err)
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-time.After(10 * time.Second):
+		server.Close()
+		t.Fatal("embedded etcd did not become ready")
+	}
+	t.Cleanup(server.Close)
+	return []string{clientURL.String()}
+}
+
+// newRawEtcdClient opens an unscoped etcd client used by tests to publish
+// fixtures directly, bypassing the runtime client under test.
+func newRawEtcdClient(t *testing.T, endpoints []string) *clientv3.Client {
+	t.Helper()
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:   endpoints,
+		DialTimeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	return client
+}
+
+// putRelease publishes one immutable config key for releaseID and only then
+// flips the project-level active key to that release.
+func putRelease(t *testing.T, raw *clientv3.Client, scope config.Scope, releaseID string, payload string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	configKey, err := configdist.ConfigKey(runtimeScopeFrom(scope), releaseID)
+	require.NoError(t, err)
+	_, err = raw.Put(ctx, configKey, payload)
+	require.NoError(t, err)
+	putActive(t, raw, scope, releaseID)
+}
+
+// putActive writes only the project-level active key. It constructs scenarios
+// where the referenced release carries no config key for the client's scope.
+func putActive(t *testing.T, raw *clientv3.Client, scope config.Scope, releaseID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	activeKey, err := configdist.ActiveKey(runtimeScopeFrom(scope).ProjectScope)
+	require.NoError(t, err)
+	_, err = raw.Put(ctx, activeKey, releaseID)
+	require.NoError(t, err)
+}
+
+// testScope returns the fully populated scope every test in this package
+// compiles into its client.
+func testScope() config.Scope {
+	return config.Scope{
+		Env:       "prod",
+		Cluster:   "china",
+		Company:   "acme",
+		Project:   "account",
+		Service:   "user",
+		Color:     "clear",
+		Namespace: "application",
+	}
+}
+
+// testClientConfig derives a client config with a unique cache file below
+// t.TempDir() and short request/retry timings so unreachable endpoints fail
+// fast.
+func testClientConfig(t *testing.T, endpoints []string, scope config.Scope) Config {
+	t.Helper()
+	return Config{
+		Endpoints:      endpoints,
+		DialTimeout:    5 * time.Second,
+		RequestTimeout: 2 * time.Second,
+		RetryMin:       10 * time.Millisecond,
+		RetryMax:       50 * time.Millisecond,
+		CachePath:      filepath.Join(t.TempDir(), "application.json"),
+		Scope:          scope,
+	}
 }
