@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/CXeon/tiles/config"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 )
@@ -52,4 +53,21 @@ func TestIsTransientRemoteErrorClassifiesPermanentFailures(t *testing.T) {
 	require.True(t, isTransientRemoteError(context.DeadlineExceeded))
 	require.True(t, isTransientRemoteError(rpctypes.ErrGRPCTimeout))
 	require.True(t, isTransientRemoteError(rpctypes.ErrGRPCStopped))
+}
+
+// ExampleNew 展示 README 中的最小客户端构造方式。本测试文件是内部测试
+// 包（package etcd），因此示例使用未限定的 New/Config 而非调用方视角的
+// etcdconfig.New/etcdconfig.Config；语义与 README 示例一致。New 不建立
+// 连接，示例无需可用的 etcd 集群。
+func ExampleNew() {
+	cfg := New(Config{
+		Endpoints: []string{"https://etcd.internal:2379"},
+		Scope: config.Scope{
+			Env: "prod", Cluster: "china", Company: "acme", Project: "account",
+			Service: "user", Color: "clear", Namespace: "application",
+		},
+		CachePath: "/var/lib/user-service/config/application.json",
+	})
+	_ = cfg
+	// Output:
 }
