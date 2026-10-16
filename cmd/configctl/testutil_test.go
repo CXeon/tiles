@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -38,8 +39,9 @@ func (stubDecryptor) Decrypt(ctx context.Context, path string) ([]byte, error) {
 // newTestApplication returns an application whose stdout and stderr are
 // captured in buffers, whose decryptor and clock are pinned, and whose etcd
 // constructor fails the test when a command unexpectedly connects to etcd.
-// The endpoint validator admits any scheme so unit tests never depend on the
-// production https-only policy.
+// The endpoint validator admits only loopback hosts, mirroring the production
+// https-only policy except for the loopback exemption the embedded test
+// servers need.
 func newTestApplication(t *testing.T) *application {
 	t.Helper()
 	// Neutralize credentials a developer shell may export so the command
@@ -54,8 +56,25 @@ func newTestApplication(t *testing.T) *application {
 			t.Fatal("this command must not construct an etcd client")
 			return nil, nil
 		},
-		validateEtcdEndpoint: func(string) error { return nil },
+		validateEtcdEndpoint: loopbackEndpoint,
 		now:                  func() time.Time { return time.Unix(1700000000, 0).UTC() },
+	}
+}
+
+// loopbackEndpoint admits only endpoints whose host is a loopback address.
+// The embedded etcd servers of the e2e tests serve plaintext HTTP on
+// 127.0.0.1; every other host keeps the production rejection, so the tests
+// exercise a validator with real accept and reject outcomes.
+func loopbackEndpoint(endpoint string) error {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("endpoint %q is not a valid URL: %v", endpoint, err)
+	}
+	switch parsed.Hostname() {
+	case "127.0.0.1", "::1", "localhost":
+		return nil
+	default:
+		return fmt.Errorf("endpoint %q is not a loopback address", endpoint)
 	}
 }
 

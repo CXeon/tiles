@@ -20,6 +20,34 @@ func TestHelpListsAllSubcommands(t *testing.T) {
 	}
 }
 
+// TestHttpsEndpointPolicy pins the production endpoint policy: only https://
+// endpoints pass. This is the single enforcement point of the internal-mTLS
+// etcd rule, so relaxing it would otherwise let ETCD_USERNAME/ETCD_PASSWORD
+// leave the machine over a plaintext connection without any test turning
+// red.
+func TestHttpsEndpointPolicy(t *testing.T) {
+	cases := []struct {
+		name     string
+		endpoint string
+		accepted bool
+	}{
+		{"https endpoint accepted", "https://etcd-1.internal:2379", true},
+		{"http endpoint rejected", "http://etcd-1.internal:2379", false},
+		{"schemeless endpoint rejected", "etcd-1.internal:2379", false},
+		{"empty endpoint rejected", "", false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := httpsEndpoint(testCase.endpoint)
+			if testCase.accepted {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestValidateDoesNotConstructEtcdClient(t *testing.T) {
 	application := newTestApplication(t)
 	application.newEtcdClient = func(etcdOptions) (*clientv3.Client, error) {
