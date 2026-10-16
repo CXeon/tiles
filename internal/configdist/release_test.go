@@ -19,6 +19,11 @@ func TestEncodeIsDeterministicAndChecksumMatches(t *testing.T) {
 	require.Len(t, Checksum(leftJSON), 64)
 }
 
+func TestEncodeRejectsNilManifestPointer(t *testing.T) {
+	_, err := Encode((*Manifest)(nil))
+	require.ErrorIs(t, err, ErrInvalidPayload)
+}
+
 func TestDecodeObjectRejectsArrayRoot(t *testing.T) {
 	_, err := DecodeObject([]byte(`["not", "an", "object"]`))
 	require.ErrorIs(t, err, ErrInvalidPayload)

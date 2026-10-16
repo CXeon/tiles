@@ -43,17 +43,19 @@ type ManifestEntry struct {
 // and sorted by service, color and namespace first; checksum and size only
 // break ties between duplicate entries so the order is always total.
 // encoding/json already sorts map keys, so object key order never varies.
+// A nil *Manifest is rejected instead of encoding as "null".
 func Encode(value any) ([]byte, error) {
 	switch typed := value.(type) {
 	case Manifest:
 		typed.Entries = sortedEntries(typed.Entries)
 		value = typed
 	case *Manifest:
-		if typed != nil {
-			sorted := *typed
-			sorted.Entries = sortedEntries(typed.Entries)
-			value = &sorted
+		if typed == nil {
+			return nil, fmt.Errorf("%w: manifest pointer is nil", ErrInvalidPayload)
 		}
+		sorted := *typed
+		sorted.Entries = sortedEntries(typed.Entries)
+		value = &sorted
 	}
 	return json.Marshal(value)
 }

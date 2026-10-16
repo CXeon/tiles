@@ -270,7 +270,7 @@ err = client.Watch(func(event *baseConfig.ChangeEvent) {
 | `ErrNoValidSnapshot` | 远端与本地缓存都无法提供有效快照 |
 | `ErrConfigMissing` | 当前 active release 中不存在请求的 Service/Color/Namespace 配置键 |
 | `ErrClientClosed` | 客户端关闭后被继续使用 |
-| `ErrInvalidCache` | 本地缓存违反缓存协议（schema 版本、release ID、校验和、权限） |
+| `ErrInvalidCache` | 本地缓存违反缓存协议（schema 版本、release ID、校验和、载荷结构非对象、权限） |
 | `ErrDecodeConfig` | 反序列化到目标结构体失败（错误文本不含配置值） |
 | `config.ErrNotLoaded` | 未调用 `Load()` 就读取配置（共享接口哨兵） |
 | `config.ErrKeyNotFound` | 指定 key 不存在（共享接口哨兵） |

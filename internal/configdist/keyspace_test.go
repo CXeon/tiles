@@ -1,6 +1,7 @@
 package configdist
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -41,6 +42,64 @@ func TestReleaseKeysRejectShortOrUppercaseIDs(t *testing.T) {
 	scope := ProjectScope{Env: "prod", Cluster: "china", Company: "acme", Project: "account"}
 	for _, releaseID := range []string{"abc123", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"} {
 		_, err := ManifestKey(scope, releaseID)
+		require.ErrorIs(t, err, ErrInvalidRelease)
+	}
+}
+
+func TestKeysAndNormalizeRejectMalformedScopeSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		scope ProjectScope
+	}{
+		{"project is dotdot", ProjectScope{Env: "prod", Cluster: "china", Company: "acme", Project: ".."}},
+		{"cluster contains slash", ProjectScope{Env: "prod", Cluster: "a/b", Company: "acme", Project: "account"}},
+		{"company contains space", ProjectScope{Env: "prod", Cluster: "china", Company: "ac me", Project: "account"}},
+		{"env starts with dash", ProjectScope{Env: "-prod", Cluster: "china", Company: "acme", Project: "account"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ActiveKey(tc.scope)
+			require.ErrorIs(t, err, ErrInvalidScope)
+			_, err = ManifestKey(tc.scope, releaseOne)
+			require.ErrorIs(t, err, ErrInvalidScope)
+			runtime := RuntimeScope{
+				ProjectScope: tc.scope, Service: "user", Color: "blue", Namespace: "application",
+			}
+			_, err = runtime.Normalize()
+			require.ErrorIs(t, err, ErrInvalidScope)
+			_, err = ConfigKey(runtime, releaseOne)
+			require.ErrorIs(t, err, ErrInvalidScope)
+		})
+	}
+}
+
+func TestNormalizeAndConfigKeyRejectMalformedRuntimeSegments(t *testing.T) {
+	base := ProjectScope{Env: "prod", Cluster: "china", Company: "acme", Project: "account"}
+	for _, tc := range []struct {
+		name    string
+		runtime RuntimeScope
+	}{
+		{"service is dotdot", RuntimeScope{ProjectScope: base, Service: "..", Color: "blue", Namespace: "application"}},
+		{"color contains slash", RuntimeScope{ProjectScope: base, Service: "user", Color: "a/b", Namespace: "application"}},
+		{"namespace contains space", RuntimeScope{ProjectScope: base, Service: "user", Color: "blue", Namespace: "app lication"}},
+		{"service starts with dash", RuntimeScope{ProjectScope: base, Service: "-user", Color: "blue", Namespace: "application"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.runtime.Normalize()
+			require.ErrorIs(t, err, ErrInvalidScope)
+			_, err = ConfigKey(tc.runtime, releaseOne)
+			require.ErrorIs(t, err, ErrInvalidScope)
+		})
+	}
+}
+
+func TestKeyConstructorsRejectMalformedReleaseIDs(t *testing.T) {
+	base := ProjectScope{Env: "prod", Cluster: "china", Company: "acme", Project: "account"}
+	for _, releaseID := range []string{
+		"", "abc123", strings.Repeat("A", 40), strings.Repeat("1", 41), strings.Repeat("g", 64),
+	} {
+		_, err := ManifestKey(base, releaseID)
+		require.ErrorIs(t, err, ErrInvalidRelease)
+		_, err = ConfigKey(RuntimeScope{ProjectScope: base, Service: "user"}, releaseID)
 		require.ErrorIs(t, err, ErrInvalidRelease)
 	}
 }
