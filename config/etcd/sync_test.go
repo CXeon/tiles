@@ -142,25 +142,87 @@ func TestCacheWriteFailureRejectsNewInMemorySnapshot(t *testing.T) {
 	require.Equal(t, "one", client.GetString("secret"))
 }
 
-func TestApplyRemoteSkipsIdenticalReleaseAndAppliesNewOne(t *testing.T) {
+func TestApplyRemoteNoOpBranchRefreshesStatusWithoutCacheWrite(t *testing.T) {
 	client := New(testClientConfig(t, []string{"127.0.0.1:1"}, testScope()))
-	snap := mustSnapshotWithRelease(t, releaseOne, `{"a":1}`)
+	// Start from a cache-like snapshot: stale, loaded long ago.
+	staleSnap, err := newSnapshot(releaseOne, []byte(`{"a":1}`), true, time.Unix(100, 0))
+	require.NoError(t, err)
 	client.mu.Lock()
-	client.publishLocked(snap)
+	client.publishLocked(staleSnap)
 	client.mu.Unlock()
 	cache := newDiskCache(filepath.Join(t.TempDir(), "application.json"))
 	client.syncCache = cache
-	before := client.Status()
-	require.NoError(t, client.applyRemote(remoteSnapshot{snapshot: snap}))
-	require.Equal(t, before, client.Status())
-	_, err := os.Stat(cache.path)
-	require.True(t, os.IsNotExist(err), "identical release must not rewrite the cache")
-	// Same payload under a different release ID is a new release and applies.
+	require.True(t, client.Status().Stale)
+
+	// The same release and checksum arrives from etcd: the snapshot was just
+	// re-confirmed, so Stale must clear and LastSuccessfulSync advance, while
+	// the cache is not rewritten and no event is disturbed (task 6).
+	confirmed, err := newSnapshot(releaseOne, []byte(`{"a":1}`), false, time.Now())
+	require.NoError(t, err)
+	require.NoError(t, client.applyRemote(remoteSnapshot{snapshot: confirmed}))
+	status := client.Status()
+	require.Equal(t, releaseOne, status.ReleaseID)
+	require.False(t, status.Stale)
+	require.Equal(t, confirmed.loadedAt, status.LastSuccessfulSync)
+	_, err = os.Stat(cache.path)
+	require.True(t, os.IsNotExist(err), "unchanged release must not rewrite the cache")
+
+	// A different release still persists first and only then swaps memory.
 	require.NoError(t, client.applyRemote(remoteSnapshot{snapshot: mustSnapshotWithRelease(t, releaseTwo, `{"a":1}`)}))
 	require.Equal(t, releaseTwo, client.Status().ReleaseID)
 	cached, err := cache.load()
 	require.NoError(t, err)
 	require.Equal(t, releaseTwo, cached.releaseID)
+}
+
+func TestSecondLoadIsIdempotentNoOp(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	raw := newRawEtcdClient(t, endpoints)
+	scope := testScope()
+	putRelease(t, raw, scope, releaseOne, `{"v":1}`)
+	client := New(testClientConfig(t, endpoints, scope))
+	require.NoError(t, client.Load())
+	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+	beforeCache, err := os.ReadFile(client.cfg.CachePath)
+	require.NoError(t, err)
+	beforeStatus := client.Status()
+	// A second Load must be an idempotent no-op: nil return, no re-load, no
+	// cache rewrite, and no second sync loop whose field writes would race
+	// the live loop's unlocked reads.
+	require.NoError(t, client.Load())
+	require.Equal(t, beforeStatus, client.Status())
+	afterCache, err := os.ReadFile(client.cfg.CachePath)
+	require.NoError(t, err)
+	require.Equal(t, beforeCache, afterCache)
+	// The one live sync loop keeps converging afterwards.
+	putRelease(t, raw, scope, releaseTwo, `{"v":2}`)
+	require.Eventually(t, func() bool {
+		return client.GetInt("v") == 2 && client.Status().ReleaseID == releaseTwo
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestCacheStartedClientClearsStaleWhenReleaseUnchanged(t *testing.T) {
+	server := newRestartableEtcd(t)
+	cfg := testClientConfig(t, server.Endpoints(), testScope())
+	require.NoError(t, newDiskCache(cfg.CachePath).save(mustSnapshotWithRelease(t, releaseCached, `{"value":"old"}`)))
+	server.Stop()
+	client := New(cfg)
+	require.NoError(t, client.Load())
+	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+	require.True(t, client.Status().Stale)
+	beforeCache, err := os.ReadFile(cfg.CachePath)
+	require.NoError(t, err)
+	server.Start()
+	// etcd returns with active pointing at the very release the cache
+	// holds: the snapshot is confirmed in place, not replaced.
+	putRelease(t, server.Client(t), cfg.Scope, releaseCached, `{"value":"old"}`)
+	require.Eventually(t, func() bool {
+		return !client.Status().Stale && client.Status().ReleaseID == releaseCached
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Equal(t, "old", client.GetString("value"))
+	afterCache, err := os.ReadFile(cfg.CachePath)
+	require.NoError(t, err)
+	require.Equal(t, beforeCache, afterCache, "unchanged release must not rewrite the cache")
 }
 
 func TestNextBackoffGrowsExponentiallyAndCaps(t *testing.T) {

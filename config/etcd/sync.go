@@ -49,17 +49,15 @@ func nextBackoff(cfg Config, current time.Duration) time.Duration {
 	return half + time.Duration(rand.Int64N(int64(half)))
 }
 
-// startSync 启动后台同步 goroutine。initialRevision 是 Load 读到快照时的
-// etcd revision：远端成功启动的客户端从它的下一个版本开始监听；传 0 表示
-// 快照来自本地缓存、没有可信 revision，循环会先执行 fullSync。
+// startSync 启动后台同步 goroutine，只由 Load 在首次成功加载后调用一次
+// （二次 Load 在锁内检查 c.loaded 幂等返回，不会再走到这里）。initialRevision
+// 是 Load 读到快照时的 etcd revision：远端成功启动的客户端从它的下一个
+// 版本开始监听；传 0 表示快照来自本地缓存、没有可信 revision，循环会先
+// 执行 fullSync。
 func (c *Client) startSync(initialRevision int64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	c.mu.Lock()
-	// 重复 Load 不得泄漏上一个循环：先取消旧循环再登记新的。
-	if c.syncCancel != nil {
-		c.syncCancel()
-	}
 	if c.closed {
 		c.mu.Unlock()
 		cancel()
@@ -128,7 +126,12 @@ func (c *Client) syncLoop(ctx context.Context, initialRevision int64) {
 // 返回 nil 表示调用方应退避后重新 fullSync。任何退出路径都不修改当前
 // 快照。
 func (c *Client) consumeWatch(ctx context.Context, startRevision int64) error {
-	watchChan, err := c.syncRemote.watchActive(ctx, c.syncScope.ProjectScope, startRevision)
+	// 专属子 context：consumeWatch 的每条返回路径（含 DELETE、fullSync
+	// 失败等非取消退出）都注销服务端 watcher。否则 watcher 会遗弃在共享
+	// gRPC 流上，长驻进程反复中断会不断累积。
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	watchChan, err := c.syncRemote.watchActive(wctx, c.syncScope.ProjectScope, startRevision)
 	if err != nil {
 		// watchActive 只在 active 键校验失败时报错；这里显式把它作为同步
 		// 失败上抛给退避重试路径，绝不转换成静默关闭的 channel。
@@ -178,9 +181,10 @@ func (c *Client) fullSync(ctx context.Context) (int64, error) {
 }
 
 // applyRemote 校验并应用一个远端快照：release ID 与校验和都和当前快照
-// 相同时不做任何操作（不写缓存、不刷新状态）；否则必须先把快照成功
-// 持久化到本地缓存，才允许替换内存状态。错误文本只含 release ID，不
-// 携带配置值。
+// 相同时跳过缓存持久化与事件投递（任务 6），但仍刷新状态元数据——快照
+// 刚刚被 etcd 重新确认，定义上不再过期，必须清除 Stale 并推进
+// LastSuccessfulSync；否则必须先把快照成功持久化到本地缓存，才允许替换
+// 内存状态。错误文本只含 release ID，不携带配置值。
 func (c *Client) applyRemote(next remoteSnapshot) error {
 	if next.snapshot == nil || next.snapshot.releaseID == "" {
 		return errors.New("etcd config: refusing snapshot without release id")
@@ -191,6 +195,14 @@ func (c *Client) applyRemote(next remoteSnapshot) error {
 	if current != nil &&
 		current.releaseID == next.snapshot.releaseID &&
 		current.checksum == next.snapshot.checksum {
+		// 同一 release、同一校验和：不重写缓存、不投递事件，只把当前
+		// 快照确认为最新（新快照 stale=false、loadedAt 为本次确认时间，
+		// 配置数据与旧快照逐字节一致）。
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.closed {
+			c.publishLocked(next.snapshot)
+		}
 		return nil
 	}
 	if err := c.syncCache.save(next.snapshot); err != nil {

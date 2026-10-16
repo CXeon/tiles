@@ -76,13 +76,19 @@ func New(cfg Config) *Client {
 // 失败时两个原因统一归入 ErrNoValidSnapshot；认证失败、权限不足等永久
 // 性错误直接返回，不读取缓存。任一路径加载成功后都会启动后台同步循环：
 // 远端成功的从 active revision 的下一个版本开始监听，缓存启动的先执行
-// fullSync。
+// fullSync。首次成功加载后再次调用 Load 是幂等 no-op（直接返回 nil）：
+// 不重新加载、不重写缓存，也绝不再启动第二个同步循环——旧循环仍在无锁
+// 读取 sync 字段，二次 startSync 的改写会构成数据竞态。加载失败的 Load
+// 不置 loaded，可以重试。
 func (c *Client) Load() error {
 	c.mu.RLock()
-	closed, cfg := c.closed, c.cfg
+	closed, cfg, loaded := c.closed, c.cfg, c.loaded
 	c.mu.RUnlock()
 	if closed {
 		return ErrClientClosed
+	}
+	if loaded {
+		return nil
 	}
 	normalized, err := cfg.normalize()
 	if err != nil {
