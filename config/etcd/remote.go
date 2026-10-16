@@ -83,3 +83,13 @@ func (s *remoteStore) loadCurrent(ctx context.Context, scope configdist.RuntimeS
 	}
 	return remoteSnapshot{snapshot: snap, activeRevision: activeResp.Header.Revision}, nil
 }
+
+// watchActive 从 startRevision 起监听 scope 的 active 键，返回事件 channel。
+// 键校验错误原样向上返回给调用方，绝不把它转换成一个静默关闭的 channel。
+func (s *remoteStore) watchActive(ctx context.Context, scope configdist.ProjectScope, startRevision int64) (clientv3.WatchChan, error) {
+	key, err := configdist.ActiveKey(scope)
+	if err != nil {
+		return nil, err
+	}
+	return s.client.Watch(ctx, key, clientv3.WithRev(startRevision)), nil
+}

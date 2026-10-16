@@ -97,6 +97,92 @@ func startEmbeddedEtcd(t *testing.T) []string {
 	return []string{clientURL.String()}
 }
 
+// restartableEtcd wraps an embedded etcd whose lifecycle the test controls:
+// one fixed loopback client/peer URL pair reserved up front, one temp data
+// directory shared by every Start, and Stop cycles that wait for the server
+// to fully terminate before the ports are reused.
+type restartableEtcd struct {
+	t         *testing.T
+	cfg       *embed.Config
+	server    *embed.Etcd
+	endpoints []string
+}
+
+// newRestartableEtcd boots the server once on its fixed URLs and registers a
+// final Stop cleanup; every later Start reuses the same URLs and data
+// directory, so published state survives restarts.
+func newRestartableEtcd(t *testing.T) *restartableEtcd {
+	t.Helper()
+	clientURL := freeURL(t)
+	peerURL := freeURL(t)
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.Logger = "zap"
+	cfg.LogLevel = "error"
+	cfg.ListenClientUrls = []url.URL{clientURL}
+	cfg.AdvertiseClientUrls = []url.URL{clientURL}
+	cfg.ListenPeerUrls = []url.URL{peerURL}
+	cfg.AdvertisePeerUrls = []url.URL{peerURL}
+	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
+	server := &restartableEtcd{
+		t:         t,
+		cfg:       cfg,
+		endpoints: []string{clientURL.String()},
+	}
+	t.Cleanup(server.Stop)
+	server.Start()
+	return server
+}
+
+// Start boots the embedded server on its fixed URLs, reusing the shared data
+// directory, and blocks until it reports ready. Starting while already
+// running is a no-op.
+func (e *restartableEtcd) Start() {
+	e.t.Helper()
+	if e.server != nil {
+		return
+	}
+	started, err := embed.StartEtcd(e.cfg)
+	require.NoError(e.t, err)
+	select {
+	case <-started.Server.ReadyNotify():
+	case <-time.After(10 * time.Second):
+		started.Close()
+		e.t.Fatal("embedded etcd did not become ready")
+	}
+	e.server = started
+}
+
+// Stop shuts the server down and waits until it has fully stopped. Repeated
+// calls (and a Stop before any Start) are safe.
+func (e *restartableEtcd) Stop() {
+	if e.server == nil {
+		return
+	}
+	server := e.server
+	e.server = nil
+	// embed.Etcd.Close returns no value in server/v3 v3.6; the server's own
+	// done channel reports the completed shutdown.
+	server.Close()
+	select {
+	case <-server.Server.StopNotify():
+	case <-time.After(10 * time.Second):
+		e.t.Fatal("embedded etcd did not stop")
+	}
+}
+
+// Endpoints returns the fixed client endpoints of the server.
+func (e *restartableEtcd) Endpoints() []string {
+	return e.endpoints
+}
+
+// Client opens an unscoped etcd client against the server for publishing
+// fixtures directly; it is closed via t.
+func (e *restartableEtcd) Client(t *testing.T) *clientv3.Client {
+	t.Helper()
+	return newRawEtcdClient(t, e.endpoints)
+}
+
 // newRawEtcdClient opens an unscoped etcd client used by tests to publish
 // fixtures directly, bypassing the runtime client under test.
 func newRawEtcdClient(t *testing.T, endpoints []string) *clientv3.Client {
