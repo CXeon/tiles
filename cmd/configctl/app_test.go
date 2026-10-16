@@ -9,6 +9,17 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
+// TestHelpListsAllSubcommands pins the top-level help contract: the help
+// command succeeds and its usage on stdout names every subcommand.
+func TestHelpListsAllSubcommands(t *testing.T) {
+	application := newTestApplication(t)
+	exitCode := application.run(context.Background(), []string{"help"})
+	require.Equal(t, 0, exitCode)
+	for _, name := range []string{"validate", "render", "publish", "rollback"} {
+		require.Contains(t, outputString(t, application.stdout), name)
+	}
+}
+
 func TestValidateDoesNotConstructEtcdClient(t *testing.T) {
 	application := newTestApplication(t)
 	application.newEtcdClient = func(etcdOptions) (*clientv3.Client, error) {

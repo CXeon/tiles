@@ -94,6 +94,8 @@ defer cfg.Close(context.Background())
 | **Apollo** | `github.com/CXeon/tiles/config/apollo` | 远程 Apollo 配置中心，服务端主动推送，支持本地备份容灾 | [文档](apollo/README.md) |
 | **Etcd** | `github.com/CXeon/tiles/config/etcd` | 面向 GitOps 的远程配置中心：Git 仓库为唯一配置源码，发布器写入不可变 release 并以 `active` 指针原子切换，支持本地快照容灾与热更新 | [文档](etcd/README.md) |
 
+Etcd 实现配套独立的发布器命令 `configctl`（`cmd/configctl`）：它扫描集中 Git 配置仓库、校验并编译有效配置、发布为 etcd 不可变 release。面向运维人员的仓库布局与命令指南见 [configctl 文档](../cmd/configctl/README.md)。
+
 ## 错误变量
 
 | 变量 | 说明 |
@@ -106,4 +108,5 @@ defer cfg.Close(context.Background())
 - [Viper 实现](viper/README.md)
 - [Apollo 实现](apollo/README.md)
 - [Etcd 实现](etcd/README.md)
+- [configctl 发布器](../cmd/configctl/README.md)
 - [tiles 项目主页](../README.md)

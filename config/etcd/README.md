@@ -1,6 +1,6 @@
 # Config - Etcd Implementation
 
-基于 etcd 的远程配置中心实现，实现 [`config.Config`](../config.go) 接口，面向 GitOps 流程：集中 Git 配置仓库是唯一配置源码，发布器 `configctl` 校验并编译整个项目的有效配置，以不可变 release 写入 etcd，并通过项目级 `active` 指针原子激活。本客户端读取当前 active release 中自身作用域的有效配置，支持本地快照容灾与热更新。
+基于 etcd 的远程配置中心实现，实现 [`config.Config`](../config.go) 接口，面向 GitOps 流程：集中 Git 配置仓库是唯一配置源码，发布器 [`configctl`](../../cmd/configctl/README.md) 校验并编译整个项目的有效配置，以不可变 release 写入 etcd，并通过项目级 `active` 指针原子激活。本客户端读取当前 active release 中自身作用域的有效配置，支持本地快照容灾与热更新。
 
 配置的评审、修改和历史追溯都发生在 Git 仓库中；发布到 etcd 的数据是编译后的只读快照。etcd 在此仅作为分发与存储层。
 
@@ -287,6 +287,7 @@ go test github.com/CXeon/tiles/config/etcd -v
 
 ## 相关链接
 
+- [configctl 发布器指南（源仓库布局与发布命令）](../../cmd/configctl/README.md)
 - [Config 接口定义](../config.go)
 - [Config 模块文档](../README.md)
 - [tiles 项目主页](../../README.md)

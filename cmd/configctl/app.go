@@ -77,11 +77,11 @@ func (e *flaggedError) Error() string { return e.err.Error() }
 func (e *flaggedError) Unwrap() error { return e.err }
 
 // run dispatches args to one subcommand and maps the outcome to the process
-// exit code: 0 on success (including -h, whose usage the flag package already
-// printed), 2 on usage errors, 1 on validation or publishing failures.
+// exit code: 0 on success (including the help command and -h, whose usage is
+// already printed), 2 on usage errors, 1 on validation or publishing failures.
 func (a *application) run(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		a.printCommandUsage()
+		a.printCommandUsage(a.stderr)
 		return exitUsage
 	}
 	command, rest := args[0], args[1:]
@@ -95,9 +95,12 @@ func (a *application) run(ctx context.Context, args []string) int {
 		err = a.runPublish(ctx, rest)
 	case "rollback":
 		err = a.runRollback(ctx, rest)
+	case "help":
+		a.printCommandUsage(a.stdout)
+		return exitSuccess
 	default:
 		fmt.Fprintf(a.stderr, "configctl: unknown command %q\n", command)
-		a.printCommandUsage()
+		a.printCommandUsage(a.stderr)
 		return exitUsage
 	}
 	if err == nil {
@@ -456,8 +459,9 @@ func usagef(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errUsage, fmt.Sprintf(format, args...))
 }
 
-// printCommandUsage writes the top-level usage summary to stderr.
-func (a *application) printCommandUsage() {
-	fmt.Fprintln(a.stderr, "usage: configctl <command> [flags]")
-	fmt.Fprintln(a.stderr, "commands: validate, render, publish, rollback")
+// printCommandUsage writes the top-level usage summary to w. Error paths use
+// stderr; the help command uses stdout so the subcommand list is capturable.
+func (a *application) printCommandUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: configctl <command> [flags]")
+	fmt.Fprintln(w, "commands: validate, render, publish, rollback")
 }
