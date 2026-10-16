@@ -59,6 +59,14 @@ type Client struct {
 	syncCache  *diskCache
 	syncCfg    Config
 	syncScope  configdist.RuntimeScope
+
+	// events/eventsDone 同样由 startSync 在 c.mu 内写入一次（Load 幂等
+	// 保证它只运行一次）：events 是同步 goroutine 入队、事件 worker 顺序
+	// 消费的有序队列；eventsDone 在事件 worker 退出时关闭。applyRemote
+	// 只在同步 goroutine 里无锁读取 events，Close 在 c.mu 内读取后等待
+	// eventsDone，绝不改写两者。
+	events     *eventQueue
+	eventsDone chan struct{}
 }
 
 var _ config.Config = (*Client)(nil)
@@ -243,16 +251,20 @@ func (c *Client) UnmarshalKey(key string, v any) error {
 	return snap.unmarshalKey(key, v)
 }
 
-// Watch 注册配置变更回调。事件投递在任务 6 中增加，本阶段只完成处理器
-// 注册。
+// Watch 注册配置变更回调，仅在 Load 之后可用。注册本身不做任何投递：
+// 后台同步应用新 release 时，由事件 worker 把精确的 ChangeEvent 按注册
+// 顺序、按 release 到达顺序投递给已注册的处理器；慢处理器只会积压在
+// worker 的队列里，不会拖慢远端同步。已关闭的客户端一律返回
+// ErrClientClosed（包括 nil handler 的情形），未加载返回 ErrNotLoaded，
+// handler 为 nil 返回参数错误。
 func (c *Client) Watch(handler config.ChangeHandler) error {
-	if handler == nil {
-		return errors.New("etcd config: watch handler must not be nil")
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return ErrClientClosed
+	}
+	if handler == nil {
+		return errors.New("etcd config: watch handler must not be nil")
 	}
 	if !c.loaded {
 		return config.ErrNotLoaded
@@ -261,9 +273,13 @@ func (c *Client) Watch(handler config.ChangeHandler) error {
 	return nil
 }
 
-// Close 幂等地关闭客户端：先取消后台同步循环（在清空 remote 之前，保证
-// 循环要么看到已取消的 ctx、要么拿到仍然有效的依赖），再释放底层 etcd
-// 连接，最后以 ctx 为界等待同步 goroutine 退出。取消会立即停止所有重试。
+// Close 幂等地关闭客户端：在 c.mu 内标记已关闭并摘除全部处理器引用后，
+// 取消根 context（同步循环与事件 worker 共享它），关闭并唤醒事件队列，
+// 然后释放锁、以调用方 ctx 为界等待同步 goroutine 和事件 worker 结束
+// （等待期间绝不持有 c.mu，期间读取方法仍返回最后一份快照）。调用方
+// ctx 先结束则返回 ctx.Err()。两个 worker 都收尾后才关闭底层 etcd 连接：
+// 根 context 已取消，worker 固有的依赖副本只会快速失败，不会因此挂住。
+// 再次调用 Close 直接返回 nil。
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
@@ -272,21 +288,35 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	c.closed = true
 	c.handlers = nil
-	if c.syncCancel != nil {
-		c.syncCancel()
-	}
-	remote, done := c.remote, c.syncDone
+	cancel := c.syncCancel
+	events, eventsDone := c.events, c.eventsDone
+	remote, syncDone := c.remote, c.syncDone
 	c.remote = nil
 	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if events != nil {
+		events.close()
+	}
+	expired := false
+	for _, done := range []chan struct{}{syncDone, eventsDone} {
+		if done == nil || expired {
+			continue
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			expired = true
+		}
+	}
 	var err error
 	if remote != nil {
 		err = remote.close()
 	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
+	if expired {
+		return ctx.Err()
 	}
 	return err
 }

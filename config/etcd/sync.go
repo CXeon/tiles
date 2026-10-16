@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -49,14 +50,17 @@ func nextBackoff(cfg Config, current time.Duration) time.Duration {
 	return half + time.Duration(rand.Int64N(int64(half)))
 }
 
-// startSync 启动后台同步 goroutine，只由 Load 在首次成功加载后调用一次
-// （二次 Load 在锁内检查 c.loaded 幂等返回，不会再走到这里）。initialRevision
-// 是 Load 读到快照时的 etcd revision：远端成功启动的客户端从它的下一个
-// 版本开始监听；传 0 表示快照来自本地缓存、没有可信 revision，循环会先
-// 执行 fullSync。
+// startSync 启动后台同步 goroutine 和事件 worker，只由 Load 在首次成功
+// 加载后调用一次（二次 Load 在锁内检查 c.loaded 幂等返回，不会再走到
+// 这里）。initialRevision 是 Load 读到快照时的 etcd revision：远端成功
+// 启动的客户端从它的下一个版本开始监听；传 0 表示快照来自本地缓存、
+// 没有可信 revision，循环会先执行 fullSync。两个 goroutine 共享同一个
+// 可取消的根 context，Close 取消它即可同时收掉同步与事件投递。
 func (c *Client) startSync(initialRevision int64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	events := newEventQueue()
+	eventDone := make(chan struct{})
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -65,6 +69,8 @@ func (c *Client) startSync(initialRevision int64) {
 	}
 	c.syncCancel = cancel
 	c.syncDone = done
+	c.events = events
+	c.eventsDone = eventDone
 	// 在锁内固化同步依赖：Close 会并发清空 c.remote/c.cache，而这些副本
 	// 只属于同步 goroutine（clientv3 在 Close 之后调用也只返回错误，不
 	// 会 panic）。Close 先取消 ctx 再关 remote，循环要么看到已取消的
@@ -78,6 +84,7 @@ func (c *Client) startSync(initialRevision int64) {
 		defer close(done)
 		c.syncLoop(ctx, initialRevision)
 	}()
+	go events.run(ctx, eventDone)
 }
 
 // syncLoop 让内存快照持续收敛到远端 active release：正常路径监听精确的
@@ -181,10 +188,13 @@ func (c *Client) fullSync(ctx context.Context) (int64, error) {
 }
 
 // applyRemote 校验并应用一个远端快照：release ID 与校验和都和当前快照
-// 相同时跳过缓存持久化与事件投递（任务 6），但仍刷新状态元数据——快照
-// 刚刚被 etcd 重新确认，定义上不再过期，必须清除 Stale 并推进
+// 相同时跳过缓存持久化与事件投递，但仍刷新状态元数据——快照刚刚被
+// etcd 重新确认，定义上不再过期，必须清除 Stale 并推进
 // LastSuccessfulSync；否则必须先把快照成功持久化到本地缓存，才允许替换
-// 内存状态。错误文本只含 release ID，不携带配置值。
+// 内存状态。替换成功后在 c.mu 锁外把 diffSnapshots 计算出的差异事件
+// 入队：只有至少一个叶子值发生了变化才入队，且事件对 worker 可见时
+// 读取方法已经反映新快照。入队走队列自己的锁，不会执行用户回调，也
+// 不阻塞下一次远端同步。错误文本只含 release ID，不携带配置值。
 func (c *Client) applyRemote(next remoteSnapshot) error {
 	if next.snapshot == nil || next.snapshot.releaseID == "" {
 		return errors.New("etcd config: refusing snapshot without release id")
@@ -209,12 +219,21 @@ func (c *Client) applyRemote(next remoteSnapshot) error {
 		return fmt.Errorf("etcd config: persist release %s: %w", next.snapshot.releaseID, err)
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
 		// 客户端正在关闭：快照已持久化，跳过内存替换。
+		c.mu.Unlock()
 		return nil
 	}
 	c.publishLocked(next.snapshot)
+	handlers := slices.Clone(c.handlers)
+	c.mu.Unlock()
+	// 没有处理器时无需构造事件；diffSnapshots 的键已排序、值已克隆，
+	// 队列拿到的事件与内存快照互不可变。
+	if len(handlers) > 0 && c.events != nil {
+		if event := diffSnapshots(current, next.snapshot); len(event.Changes) > 0 {
+			c.events.enqueue(queuedEvent{event: event, handlers: handlers})
+		}
+	}
 	return nil
 }
 

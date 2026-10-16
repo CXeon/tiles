@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -248,5 +249,41 @@ func testClientConfig(t *testing.T, endpoints []string, scope config.Scope) Conf
 		RetryMax:       50 * time.Millisecond,
 		CachePath:      filepath.Join(t.TempDir(), "application.json"),
 		Scope:          scope,
+	}
+}
+
+// newLoadedTestClient boots an embedded etcd, publishes a releaseOne payload
+// of {"number":1}, loads a client against it and registers the client's Close
+// with t.
+func newLoadedTestClient(t *testing.T) (*Client, *clientv3.Client) {
+	t.Helper()
+	endpoints := startEmbeddedEtcd(t)
+	raw := newRawEtcdClient(t, endpoints)
+	scope := testScope()
+	putRelease(t, raw, scope, releaseOne, `{"number":1}`)
+	client := New(testClientConfig(t, endpoints, scope))
+	require.NoError(t, client.Load())
+	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+	return client, raw
+}
+
+// activateNumberRelease publishes {"number":<number>} under releaseID and
+// flips the active pointer to it, delegating key construction and ordering to
+// putRelease.
+func activateNumberRelease(t *testing.T, raw *clientv3.Client, scope config.Scope, releaseID string, number int) {
+	t.Helper()
+	putRelease(t, raw, scope, releaseID, fmt.Sprintf(`{"number":%d}`, number))
+}
+
+// receiveInt receives one value from values, failing the test instead of
+// hanging forever when no value arrives within five seconds.
+func receiveInt(t *testing.T, values <-chan int) int {
+	t.Helper()
+	select {
+	case value := <-values:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a handler delivery")
+		return 0
 	}
 }
