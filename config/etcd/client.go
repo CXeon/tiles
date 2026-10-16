@@ -41,6 +41,12 @@ type Client struct {
 	loaded   bool
 	closed   bool
 
+	// loadMu 把整个 Load 串行化：并发的首次 Load（含失败后的并发重试，
+	// README 允许失败后重试）逐个进入临界区，进入后复查 closed/loaded，
+	// 保证恰好发布一次、恰好启动一组同步/事件 goroutine。锁序恒为
+	// loadMu → c.mu，任何路径不得反序获取。
+	loadMu sync.Mutex
+
 	// failedSyncs 统计失败的同步尝试次数（atomic，由同步 goroutine 写
 	// 入），只作为测试观测同步循环已处理失败的手段。
 	failedSyncs atomic.Int64
@@ -85,10 +91,15 @@ func New(cfg Config) *Client {
 // 性错误直接返回，不读取缓存。任一路径加载成功后都会启动后台同步循环：
 // 远端成功的从 active revision 的下一个版本开始监听，缓存启动的先执行
 // fullSync。首次成功加载后再次调用 Load 是幂等 no-op（直接返回 nil）：
-// 不重新加载、不重写缓存，也绝不再启动第二个同步循环——旧循环仍在无锁
-// 读取 sync 字段，二次 startSync 的改写会构成数据竞态。加载失败的 Load
-// 不置 loaded，可以重试。
+// 不重新加载、不重写缓存，也绝不再启动第二组同步/事件 goroutine——旧
+// 循环仍在无锁读取 sync/events 字段，二次 startSync 的改写会构成数据
+// 竞态，且会覆写旧循环的 cancel 使其永久泄漏。加载失败的 Load 不置
+// loaded，可以重试；整个 Load 由 loadMu 串行化，因此并发的首次 Load
+// （含失败后的并发重试）也只会逐个完整执行，首个成功者发布并启动后台
+// 任务，其余随后在复查 loaded 时幂等返回 nil，结果完全一致。
 func (c *Client) Load() error {
+	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
 	c.mu.RLock()
 	closed, cfg, loaded := c.closed, c.cfg, c.loaded
 	c.mu.RUnlock()

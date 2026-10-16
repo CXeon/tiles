@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,6 +196,45 @@ func TestSecondLoadIsIdempotentNoOp(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, beforeCache, afterCache)
 	// The one live sync loop keeps converging afterwards.
+	putRelease(t, raw, scope, releaseTwo, `{"v":2}`)
+	require.Eventually(t, func() bool {
+		return client.GetInt("v") == 2 && client.Status().ReleaseID == releaseTwo
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func TestConcurrentFirstLoadPublishesExactlyOnce(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	raw := newRawEtcdClient(t, endpoints)
+	scope := testScope()
+	putRelease(t, raw, scope, releaseOne, `{"v":1}`)
+	client := New(testClientConfig(t, endpoints, scope))
+	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+
+	const loaders = 8
+	results := make([]error, loaders)
+	barrier := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range loaders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-barrier
+			results[i] = client.Load()
+		}()
+	}
+	close(barrier)
+	wg.Wait()
+	// Every concurrent Load agrees: success, one consistent published
+	// snapshot, and no sync failure (a second started loop would watch over
+	// a remote that setRemoteLocked just closed and go into retry backoff).
+	for _, err := range results {
+		require.NoError(t, err)
+	}
+	require.Equal(t, releaseOne, client.Status().ReleaseID)
+	require.Equal(t, 1, client.GetInt("v"))
+	require.False(t, client.Status().Stale)
+	require.Equal(t, int64(0), client.failedSyncs.Load())
+	// The single live sync loop keeps converging afterwards.
 	putRelease(t, raw, scope, releaseTwo, `{"v":2}`)
 	require.Eventually(t, func() bool {
 		return client.GetInt("v") == 2 && client.Status().ReleaseID == releaseTwo
