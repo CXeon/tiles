@@ -24,6 +24,16 @@ func TestDecodeObjectRejectsArrayRoot(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidPayload)
 }
 
+func TestDecodeObjectRejectsTrailingTokens(t *testing.T) {
+	for _, payload := range []string{`{"a":1} ]`, `{"a":1} }`, `{"a":1} {"b":2}`, `{"a":1} null`} {
+		_, err := DecodeObject([]byte(payload))
+		require.ErrorIs(t, err, ErrInvalidPayload)
+	}
+	value, err := DecodeObject([]byte("{\"a\":1}\n"))
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"a": float64(1)}, value)
+}
+
 func TestManifestValidateRejectsMismatchedOrUnsortedEntries(t *testing.T) {
 	manifest := Manifest{
 		SchemaVersion: 1,

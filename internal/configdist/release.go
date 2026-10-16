@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"time"
@@ -88,7 +89,8 @@ func DecodeObject(payload []byte) (map[string]any, error) {
 	if err := decoder.Decode(&value); err != nil || value == nil {
 		return nil, fmt.Errorf("%w: payload is not a JSON object", ErrInvalidPayload)
 	}
-	if decoder.More() {
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("%w: payload has trailing data", ErrInvalidPayload)
 	}
 	return value, nil
