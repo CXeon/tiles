@@ -852,7 +852,7 @@ func TestHelpListsAllSubcommands(t *testing.T) {
 
 - [ ] **步骤 3：记录源配置布局和运维流程**
 
-`cmd/configctl/README.md` 必须包括：目录树、`{}` 标记示例、namespace 和密钥文件命名规则、`.sops.yaml`/age 配置、准确的合并示例、可选 schema 辅助文件约定、四个命令、通过环境变量传入 etcd 凭证、mTLS 要求、原子 release 行为、回滚，以及“render 始终脱敏”和“CI 选型与命令无关”的明确说明。还要给出三类键的具体值示例：`active` 保存原始 SHA 文本，`releases/<sha>/manifest` 保存 JSON manifest，`releases/<sha>/<service>/<color>/<namespace>` 保存确定性有效配置 JSON。在不选择 CI 厂商的前提下定义未来 push 触发契约：检出被推送的准确 commit，从受保护 CI 密钥注入 SOPS identity 和 etcd 凭证，先执行 `configctl validate`，再执行 `configctl publish --release-id <full-commit-sha>`；任一命令非 0 退出都不得改变 `active`，并使任务失败。
+`cmd/configctl/README.md` 必须包括：目录树、`{}` 标记示例、namespace 和密钥文件命名规则、`.sops.yaml`/age 配置、准确的合并示例、可选 schema 辅助文件约定、四个命令、通过环境变量传入 etcd 凭证、mTLS 要求、发布账号项目前缀写权限与运行时账号项目前缀只读权限（隔离边界为项目：etcd 原生授权无法表达跨 release 的服务级前缀）、原子 release 行为、回滚、release 不清理导致的 etcd 存储增长与压缩/配额注意事项，以及“render 始终脱敏”“CI 落地前本地发布可绕过 Git 评审”和“CI 选型与命令无关”的明确说明。还要给出三类键的具体值示例：`active` 保存原始 SHA 文本，`releases/<sha>/manifest` 保存 JSON manifest，`releases/<sha>/<service>/<color>/<namespace>` 保存确定性有效配置 JSON。在不选择 CI 厂商的前提下定义未来 push 触发契约：检出被推送的准确 commit，从受保护 CI 密钥注入 SOPS identity 和 etcd 凭证，先执行 `configctl validate`，再执行 `configctl publish --release-id <full-commit-sha>`；任一命令非 0 退出都不得改变 `active`，并使任务失败。
 
 在 `config/etcd/README.md`、`config/README.md` 和根目录 `README.md` 中链接该指南。运行时初始化说明保留在 `config/etcd/README.md`，不要在那里重复完整发布器指南。
 

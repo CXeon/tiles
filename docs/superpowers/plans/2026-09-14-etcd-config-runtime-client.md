@@ -16,6 +16,8 @@
 - 运行时客户端只读取 `active` 和自身已编译的 `Service/Color/Namespace` 配置值，不读取 Git、源配置层或 SOPS 文件，也不在运行时合并继承层。
 - 一个项目 release 使用一个 Git commit SHA 作为 release ID；release 配置值和 manifest 不可变，只有 `active` 可变。
 - 首次读取远端失败时，只能回退到有效的本地快照；远端配置和本地快照都不存在时，`Load()` 必须失败。
+- 缓存回退仅限网络不可达、超时、etcd 不可用等暂时性错误；认证失败、权限不足等永久性错误使 `Load()` 直接失败，不得回退本地快照。
+- 当前 release 中不存在请求的 `Service/Color/Namespace` 配置键时，`Load()` 返回 `ErrConfigMissing`，不得以空配置启动。
 - 使用缓存启动的客户端在 etcd 恢复后执行一次简单的全量同步，不回放历史配置事件。
 - 本地缓存是明文，目录权限为 `0700`、文件权限为 `0600`，并采用原子写入。生产缓存路径不得使用 `/tmp`、共享卷、镜像层或 Git 工作树。
 - etcd 连接支持用户名/密码和调用方提供的 mTLS 配置；运行时凭证仅具有只读权限。
@@ -468,11 +470,12 @@ git commit -m "feat(config): persist last-known-good etcd snapshot"
 func startEmbeddedEtcd(t *testing.T) []string
 func newRawEtcdClient(t *testing.T, endpoints []string) *clientv3.Client
 func putRelease(t *testing.T, raw *clientv3.Client, scope config.Scope, releaseID string, payload string)
+func putActive(t *testing.T, raw *clientv3.Client, scope config.Scope, releaseID string)
 func testScope() config.Scope
 func testClientConfig(t *testing.T, endpoints []string, scope config.Scope) Config
 ```
 
-`putRelease` 必须先写不可变配置键，再写项目级 `active` 键。`testClientConfig` 在 `t.TempDir()` 下使用唯一缓存文件，并设置较短的请求和重试时间；所有辅助函数都要为其创建的客户端和嵌入式服务注册清理逻辑。
+`putRelease` 必须先写不可变配置键，再写项目级 `active` 键；`putActive` 只写项目级 `active` 键，用于构造 release 中没有配置键的场景。`testClientConfig` 在 `t.TempDir()` 下使用唯一缓存文件，并设置较短的请求和重试时间；所有辅助函数都要为其创建的客户端和嵌入式服务注册清理逻辑。
 
 - [ ] **步骤 2：编写会失败的远端加载和缓存回退测试**
 
@@ -505,11 +508,28 @@ func TestLoadFailsWhenRemoteAndCacheAreUnavailable(t *testing.T) {
 	err := client.Load()
 	require.ErrorIs(t, err, ErrNoValidSnapshot)
 }
+
+func TestLoadFailsWhenConfigKeyMissing(t *testing.T) {
+	endpoints := startEmbeddedEtcd(t)
+	raw := newRawEtcdClient(t, endpoints)
+	putActive(t, raw, testScope(), releaseOne)
+	client := New(testClientConfig(t, endpoints, testScope()))
+	require.ErrorIs(t, client.Load(), ErrConfigMissing)
+}
+
+func TestIsTransientRemoteErrorClassifiesPermanentFailures(t *testing.T) {
+	require.False(t, isTransientRemoteError(rpctypes.ErrGRPCAuthFailed))
+	require.False(t, isTransientRemoteError(rpctypes.ErrGRPCInvalidAuthToken))
+	require.False(t, isTransientRemoteError(rpctypes.ErrGRPCPermissionDenied))
+	require.True(t, isTransientRemoteError(context.DeadlineExceeded))
+	require.True(t, isTransientRemoteError(rpctypes.ErrGRPCTimeout))
+	require.True(t, isTransientRemoteError(rpctypes.ErrGRPCUnavailable))
+}
 ```
 
 - [ ] **步骤 3：运行首次加载测试并确认失败**
 
-运行：`go test ./config/etcd -run 'TestLoad' -v`
+运行：`go test ./config/etcd -run 'TestLoad|TestIsTransientRemoteError' -v`
 
 预期：失败，因为 `Client`、`New` 和远端加载逻辑尚不存在。
 
@@ -531,13 +551,14 @@ func (s *remoteStore) loadCurrent(ctx context.Context, scope configdist.RuntimeS
 func (s *remoteStore) close() error
 ```
 
-`loadCurrent` 首先使用默认的线性一致性读取执行 `Get(active)`，拒绝 active 缺失或值为空的情况，然后读取该 release 下的不可变配置键。它返回 active 响应头中的 revision，供后续 watch 无缝衔接。错误中可以包含键路径和 release ID，但不得包含配置值字节。
+`loadCurrent` 首先使用默认的线性一致性读取执行 `Get(active)`，拒绝 active 缺失或值为空的情况，然后读取该 release 下的不可变配置键；配置键不存在时返回 `ErrConfigMissing`，与 active 缺失同样视为发布协议错误。它返回 active 响应头中的 revision，供后续 watch 无缝衔接。错误中可以包含键路径和 release ID，但不得包含配置值字节。
 
 - [ ] **步骤 5：实现单次加载客户端和本地回退**
 
 ```go
 var (
 	ErrNoValidSnapshot = errors.New("no valid configuration snapshot")
+	ErrConfigMissing   = errors.New("configuration key missing from release")
 	ErrClientClosed    = errors.New("configuration client closed")
 )
 
@@ -556,13 +577,14 @@ type Client struct {
 func New(cfg Config) *Client
 func (c *Client) Load() error
 func (c *Client) Status() Status
+func isTransientRemoteError(err error) bool
 ```
 
-`Load` 校验并补齐默认配置，创建 etcd 客户端，在 `RequestTimeout` 内尝试远端读取；远端数据必须先成功持久化，再发布为内存快照。任意远端读取错误都尝试回退到 `diskCache.load`；若缓存也失败，则将两个原因统一归入 `ErrNoValidSnapshot`。增加编译期断言 `var _ config.Config = (*Client)(nil)`，所有读取方法都委托给当前不可变快照。此阶段 `Watch` 可以完成处理器注册，事件投递在任务 5 中增加。即使后台同步尚未实现，`Close` 也必须能安全关闭 etcd 客户端。
+`Load` 校验并补齐默认配置，创建 etcd 客户端，在 `RequestTimeout` 内尝试远端读取；远端数据必须先成功持久化，再发布为内存快照。远端读取错误先经 `isTransientRemoteError` 分类：暂时性错误（网络不可达、超时、etcd 不可用）才回退 `diskCache.load`，缓存也失败时将两个原因统一归入 `ErrNoValidSnapshot`；认证失败、权限不足等永久性错误直接返回，不读取缓存。增加编译期断言 `var _ config.Config = (*Client)(nil)`，所有读取方法都委托给当前不可变快照。此阶段 `Watch` 可以完成处理器注册，事件投递在任务 5 中增加。即使后台同步尚未实现，`Close` 也必须能安全关闭 etcd 客户端。
 
 - [ ] **步骤 6：在竞态检测器下运行客户端测试**
 
-运行：`go test -race ./config/etcd -run 'TestLoad' -v`
+运行：`go test -race ./config/etcd -run 'TestLoad|TestIsTransientRemoteError' -v`
 
 预期：通过，且无数据竞态。
 
