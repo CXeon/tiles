@@ -39,9 +39,10 @@ if err := client.Load(); err != nil {
     log.Fatal(err)
 }
 
-// 读取配置
+// 读取配置并初始化组件
 host := client.GetString("database.host")
 port := client.GetInt("database.port")
+initDatabase(host, port) // 示例：用读取到的配置值初始化业务组件
 
 // 监听配置变更（Load 成功后客户端已在后台监听 active，这里只是注册回调）
 err := client.Watch(func(event *baseConfig.ChangeEvent) {
@@ -144,7 +145,7 @@ client := etcdconfig.New(etcdconfig.Config{
 })
 ```
 
-传入的 `TLS` 配置会被克隆，构造之后的修改不影响客户端。
+客户端在 `Load` 时克隆传入的 TLS 配置（`New` 只保存引用），加载之后的修改不影响客户端；`New` 与 `Load` 之间修改 `*tls.Config` 会进入客户端。
 
 ## 客户端读取的 etcd 键
 
@@ -174,7 +175,7 @@ WATCH /tiles/config/v1/prod/china/acme/account/active
 
 | 场景 | 远端读取结果 | 本地缓存 | `Load()` 结果 | `Status().Stale` |
 |------|-------------|---------|--------------|------------------|
-| 正常启动 | 成功 | —（先落盘再发布内存） | `nil` | `false` |
+| 正常启动 | 成功 | — | `nil` | `false` |
 | etcd 暂时不可用（网络不可达、超时、etcd 不可用） | 暂时性错误 | 有有效快照 | `nil`（回退快照） | `true` |
 | etcd 暂时不可用 | 暂时性错误 | 缺失或校验失败 | `ErrNoValidSnapshot` | — |
 | 认证失败、权限不足 | 永久性错误 | 不读取缓存 | 原始错误 | — |
@@ -244,7 +245,7 @@ err = client.Watch(func(event *baseConfig.ChangeEvent) {
 
 本地缓存（`CachePath`）是**明文**文件，包含 release ID、内容校验和和完整有效配置——含发布器解密后的密钥。它的安全性依赖宿主机边界：
 
-- 客户端保证：写入走同目录临时文件 + `rename` 原子替换并 `fsync`，直接父目录权限 `0700`、缓存文件权限 `0600`；读取时校验 schema 版本、release ID、SHA-256 校验和与文件/目录权限，任何一项不符（例如权限宽于 `0600`/`0700`）都拒绝加载（`ErrInvalidCache`）。
+- 客户端保证：写入走同目录临时文件 + `rename` 原子替换并 `fsync`，直接父目录权限 `0700`、缓存文件权限 `0600`；读取时校验 schema 版本、release ID、SHA-256 校验和、载荷为单个 JSON 对象（根节点非对象拒绝）与文件/目录权限，任何一项不符（例如权限宽于 `0600`/`0700`）都拒绝加载（`ErrInvalidCache`）。
 - 部署方保证：缓存目录放在实例私有的持久卷（如 `/var/lib/<service>/config/`），宿主机或磁盘加密；不得使用 `/tmp`、NFS 等共享卷、容器镜像层或 Git 工作目录；备份按敏感数据处理。
 
 ## 网络与权限
