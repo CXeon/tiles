@@ -43,14 +43,18 @@ func testProjectScope() configdist.ProjectScope {
 
 func TestScanDiscoversServicesColorsAndNamespaceUnion(t *testing.T) {
 	root := writeProjectTree(t, map[string]string{
-		"_project/clear/application.yaml":   "log:\n  level: info\n",
-		"_project/clear/feature-flags.yaml": "feature:\n  shared: true\n",
-		"user/clear/application.yaml":       "server:\n  port: 8081\n",
-		"user/blue/feature-flags.yaml":      "feature:\n  newProfile: true\n",
-		"file/clear/application.yaml":       "{}\n",
+		"_project/clear/application.yaml":          "log:\n  level: info\n",
+		"_project/clear/feature-flags.yaml":        "feature:\n  shared: true\n",
+		"user/clear/application.yaml":              "server:\n  port: 8081\n",
+		"user/clear/application.secrets.sops.yaml": "encrypted fixture\n",
+		"user/blue/feature-flags.yaml":             "feature:\n  newProfile: true\n",
+		"file/clear/application.yaml":              "{}\n",
 	})
 	project, err := Scan(root, configdist.ProjectScope{Env: "prod", Cluster: "china", Company: "acme", Project: "account"})
 	require.NoError(t, err)
+	// The secrets fragment must join the application namespace instead of
+	// declaring a spurious namespace such as application.secrets.sops, so the
+	// expected target set is unchanged by the secret file.
 	require.Equal(t, []Target{
 		{Service: "file", Color: "clear", Namespace: "application"},
 		{Service: "file", Color: "clear", Namespace: "feature-flags"},
@@ -59,6 +63,9 @@ func TestScanDiscoversServicesColorsAndNamespaceUnion(t *testing.T) {
 		{Service: "user", Color: "clear", Namespace: "application"},
 		{Service: "user", Color: "clear", Namespace: "feature-flags"},
 	}, project.Targets())
+	layer := project.Services["user"].Colors["clear"]["application"]
+	require.Equal(t, filepath.Join(root, "user", "clear", "application.yaml"), layer.PlainPath)
+	require.Equal(t, filepath.Join(root, "user", "clear", "application.secrets.sops.yaml"), layer.SecretPath)
 }
 
 func TestScanAcceptsEmptyApplicationAsColorMarker(t *testing.T) {
