@@ -22,7 +22,7 @@ tiles/
 ├── cache/                # 缓存模块（接口 + Memory / Redis 实现）
 ├── cmd/
 │   └── configctl/        # 配置发布器命令（GitOps：校验编译 Git 配置仓库并发布到 etcd）
-├── config/               # 配置模块（接口 + Viper / Apollo / Etcd 实现）
+├── config/               # 配置模块（接口 + Viper / Etcd 实现）
 ├── context/              # 上下文模块（AppContext，微服务链路字段透传）
 ├── db/
 │   └── gormdb/           # 数据库模块（基于 GORM，支持 MySQL / PostgreSQL / SQLite）
@@ -65,7 +65,6 @@ tiles/
 
 **可用实现**：
 - **Viper**：本地文件（YAML/JSON/TOML/ENV）+ 环境变量绑定，基于 fsnotify 热更新 - [文档](config/viper/README.md)
-- **Apollo**：远程 Apollo 配置中心，服务端主动推送，支持本地备份容灾 - [文档](config/apollo/README.md)
 - **Etcd**：面向 GitOps 的远程配置中心，Git 仓库为唯一配置源码，发布器把有效配置写入 etcd 不可变 release 并以 `active` 指针原子切换，支持本地快照容灾与热更新 - [文档](config/etcd/README.md)
 
 **配套发布器**：**configctl**（`cmd/configctl`）——独立的配置发布器命令，扫描集中 Git 配置仓库，校验、编译并发布 etcd 不可变 release，支持原子切换与回滚 - [文档](cmd/configctl/README.md)

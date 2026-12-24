@@ -3,7 +3,6 @@ module github.com/CXeon/tiles
 go 1.25.5
 
 require (
-	github.com/apolloconfig/agollo/v4 v4.4.0
 	github.com/bytedance/sonic v1.15.1
 	github.com/fsnotify/fsnotify v1.7.0
 	github.com/gin-gonic/gin v1.12.0

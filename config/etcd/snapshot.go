@@ -200,7 +200,7 @@ func cloneValue(value any) any {
 	}
 }
 
-// toString 与 Apollo/Viper 的 GetString 语义一致：字符串原样返回，其他
+// toString 与 Viper 的 GetString 语义一致：字符串原样返回，其他
 // 标量按默认格式化，缺失值返回空字符串。
 func toString(value any) string {
 	switch typed := value.(type) {
@@ -213,7 +213,7 @@ func toString(value any) string {
 	}
 }
 
-// toInt 转换各类数值类型（浮点截断，与 Apollo/Viper 一致）；数字字符串
+// toInt 转换各类数值类型（浮点截断，与 Viper 一致）；数字字符串
 // 按 Viper/cast 语义解析（strconv.ParseInt 基数 0）；其余返回 0。
 func toInt(value any) int {
 	switch typed := value.(type) {
@@ -237,7 +237,7 @@ func toInt(value any) int {
 	}
 }
 
-// toBool 接受布尔值，以及 Viper（strconv.ParseBool）和 Apollo（"yes"）
+// toBool 接受布尔值，以及 strconv.ParseBool 与 "yes"
 // 认可的全部字符串拼法；其余返回 false。
 func toBool(value any) bool {
 	switch typed := value.(type) {

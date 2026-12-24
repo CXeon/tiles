@@ -239,7 +239,7 @@ err = client.Watch(func(event *baseConfig.ChangeEvent) {
 })
 ```
 
-注意 `UnmarshalKey` 的键语义：键不存在或值为 JSON `null` 时返回 `config.ErrKeyNotFound`——与 tiles 的 Apollo 实现一致（Viper 实现此时静默成功）。依赖可空键的业务应显式区分"键缺失"与"空对象 `{}`"两种情况。
+注意 `UnmarshalKey` 的键语义：键不存在或值为 JSON `null` 时返回 `config.ErrKeyNotFound`（Viper 实现此时静默成功）。依赖可空键的业务应显式区分"键缺失"与"空对象 `{}`"两种情况。
 
 ## 本地明文缓存
 
