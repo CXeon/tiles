@@ -1,6 +1,14 @@
 package viper
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/CXeon/tiles/config"
+)
 
 // ErrDecodeConfig 在 Unmarshal 或 UnmarshalKey 将配置解码到目标结构体失败时返回，
 // 不透传底层解码器的配置明文值。
@@ -23,4 +31,293 @@ type Config struct {
 	// 空字符串表示不加载任何 .env 文件；非空路径不存在或解析失败时 Load 返回错误。
 	// .env 内容仅作用于当前实例，不会写入全局进程环境变量。
 	EnvFile string
+}
+
+var _ config.Config = (*configImpl)(nil)
+
+type configImpl struct {
+	cfg Config
+
+	mu           sync.RWMutex
+	loaded       bool
+	closed       bool
+	snapshot     *snapshot
+	env          *envResolver
+	resolvedFile string
+	handlers     []config.ChangeHandler
+	watchStarted bool
+	watcher      *fileWatcher
+	events       *eventQueue
+	eventsCancel context.CancelFunc
+	eventsDone   chan struct{}
+	debounce     time.Duration
+}
+
+// New 创建一个基于 Viper 的配置实例。
+// 构造时深拷贝 ConfigPaths，并为未指定的 ConfigPaths/ConfigType 填入默认值。
+func New(cfg Config) config.Config {
+	cfgCopy := cfg
+	if len(cfg.ConfigPaths) == 0 {
+		cfgCopy.ConfigPaths = []string{"."}
+	} else {
+		cfgCopy.ConfigPaths = slices.Clone(cfg.ConfigPaths)
+	}
+	if cfgCopy.ConfigType == "" {
+		cfgCopy.ConfigType = "yaml"
+	}
+	return &configImpl{
+		cfg:      cfgCopy,
+		debounce: defaultWatchDebounce,
+	}
+}
+
+func (c *configImpl) Load(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	c.mu.RLock()
+	closed := c.closed
+	loaded := c.loaded
+	c.mu.RUnlock()
+	if closed {
+		return config.ErrClientClosed
+	}
+	if loaded {
+		return nil
+	}
+
+	if c.cfg.ConfigName == "" {
+		return errors.New("viper config: ConfigName is required")
+	}
+
+	envFileData, err := loadEnvFile(c.cfg.EnvFile)
+	if err != nil {
+		return err
+	}
+
+	snap, resolvedFile, err := loadFileSnapshot(c.cfg)
+	if err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	env := newEnvResolver(c.cfg.EnvPrefix, c.cfg.DisableAutoEnv, envFileData)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return config.ErrClientClosed
+	}
+	if c.loaded {
+		return nil
+	}
+
+	c.snapshot = snap
+	c.env = env
+	c.resolvedFile = resolvedFile
+	c.loaded = true
+	return nil
+}
+
+func (c *configImpl) currentState() (*snapshot, *envResolver, error) {
+	c.mu.RLock()
+	snap := c.snapshot
+	env := c.env
+	c.mu.RUnlock()
+	if snap == nil {
+		return nil, nil, config.ErrNotLoaded
+	}
+	return snap, env, nil
+}
+
+func (c *configImpl) Has(key string) (bool, error) {
+	snap, _, err := c.currentState()
+	if err != nil {
+		return false, err
+	}
+	return snap.has(key), nil
+}
+
+func (c *configImpl) Get(key string) (any, error) {
+	snap, env, err := c.currentState()
+	if err != nil {
+		return nil, err
+	}
+	return snap.get(key, env)
+}
+
+func (c *configImpl) GetString(key string) (string, error) {
+	snap, env, err := c.currentState()
+	if err != nil {
+		return "", err
+	}
+	return snap.getString(key, env)
+}
+
+func (c *configImpl) GetInt(key string) (int, error) {
+	snap, env, err := c.currentState()
+	if err != nil {
+		return 0, err
+	}
+	return snap.getInt(key, env)
+}
+
+func (c *configImpl) GetBool(key string) (bool, error) {
+	snap, env, err := c.currentState()
+	if err != nil {
+		return false, err
+	}
+	return snap.getBool(key, env)
+}
+
+func (c *configImpl) GetFloat64(key string) (float64, error) {
+	snap, env, err := c.currentState()
+	if err != nil {
+		return 0, err
+	}
+	return snap.getFloat64(key, env)
+}
+
+func (c *configImpl) Unmarshal(v any) error {
+	snap, env, err := c.currentState()
+	if err != nil {
+		return err
+	}
+	return snap.unmarshal(v, env)
+}
+
+func (c *configImpl) UnmarshalKey(key string, v any) error {
+	snap, env, err := c.currentState()
+	if err != nil {
+		return err
+	}
+	return snap.unmarshalKey(key, v, env)
+}
+
+func (c *configImpl) Watch(handler config.ChangeHandler) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return config.ErrClientClosed
+	}
+	if handler == nil {
+		return errors.New("viper config: watch handler must not be nil")
+	}
+	if !c.loaded {
+		return config.ErrNotLoaded
+	}
+
+	if !c.watchStarted {
+		watcher, err := startFileWatcher(c.resolvedFile, c.debounce, c.reload)
+		if err != nil {
+			return err
+		}
+		evQueue := newEventQueue()
+		evCtx, evCancel := context.WithCancel(context.Background())
+		evDone := make(chan struct{})
+
+		c.watcher = watcher
+		c.events = evQueue
+		c.eventsCancel = evCancel
+		c.eventsDone = evDone
+		c.watchStarted = true
+		go evQueue.run(evCtx, evDone)
+	}
+
+	c.handlers = append(c.handlers, handler)
+	return nil
+}
+
+func (c *configImpl) reload() {
+	c.mu.RLock()
+	if c.closed || !c.loaded {
+		c.mu.RUnlock()
+		return
+	}
+	resolvedFile := c.resolvedFile
+	configType := c.cfg.ConfigType
+	env := c.env
+	c.mu.RUnlock()
+
+	nextSnap, err := loadFileSnapshotAt(resolvedFile, configType)
+	if err != nil {
+		return
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	event := diffSnapshots(c.snapshot, nextSnap, env)
+	c.snapshot = nextSnap
+	var events *eventQueue
+	var handlers []config.ChangeHandler
+	if event != nil && len(event.Changes) > 0 && len(c.handlers) > 0 && c.events != nil {
+		events = c.events
+		handlers = slices.Clone(c.handlers)
+	}
+	c.mu.Unlock()
+
+	if events != nil {
+		events.enqueue(queuedEvent{
+			event:    event,
+			handlers: handlers,
+		})
+	}
+}
+
+func (c *configImpl) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	c.handlers = nil
+	watcher := c.watcher
+	events := c.events
+	eventsCancel := c.eventsCancel
+	eventsDone := c.eventsDone
+	c.watcher = nil
+	c.events = nil
+	c.eventsCancel = nil
+	c.eventsDone = nil
+	c.mu.Unlock()
+
+	if events != nil {
+		events.close()
+	}
+	if eventsCancel != nil {
+		eventsCancel()
+	}
+
+	var stopErr error
+	if watcher != nil {
+		stopErr = watcher.stop(ctx)
+	}
+
+	if eventsDone != nil {
+		select {
+		case <-eventsDone:
+		case <-ctx.Done():
+			if stopErr == nil {
+				stopErr = ctx.Err()
+			}
+		}
+	}
+
+	return stopErr
 }
