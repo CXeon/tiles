@@ -198,9 +198,21 @@ func cloneReflectContainer(v any, recurse func(any) any) any {
 		if rv.IsNil() {
 			return v
 		}
-		dst := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		elemType := rv.Type().Elem()
+		elems := make([]any, rv.Len())
+		allAssignable := true
 		for i := range rv.Len() {
 			elem := recurse(rv.Index(i).Interface())
+			elems[i] = elem
+			if elem != nil && !reflect.TypeOf(elem).AssignableTo(elemType) {
+				allAssignable = false
+			}
+		}
+		if !allAssignable {
+			return elems
+		}
+		dst := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		for i, elem := range elems {
 			if elem != nil {
 				dst.Index(i).Set(reflect.ValueOf(elem))
 			}
@@ -210,14 +222,36 @@ func cloneReflectContainer(v any, recurse func(any) any) any {
 		if rv.IsNil() {
 			return v
 		}
-		dst := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		elemType := rv.Type().Elem()
+		type mapEntry struct {
+			key reflect.Value
+			val any
+		}
+		entries := make([]mapEntry, 0, rv.Len())
+		allAssignable := true
 		iter := rv.MapRange()
 		for iter.Next() {
+			keyCopy := reflect.New(iter.Key().Type()).Elem()
+			keyCopy.Set(iter.Key())
 			elem := recurse(iter.Value().Interface())
-			if elem != nil {
-				dst.SetMapIndex(iter.Key(), reflect.ValueOf(elem))
+			entries = append(entries, mapEntry{key: keyCopy, val: elem})
+			if elem != nil && !reflect.TypeOf(elem).AssignableTo(elemType) {
+				allAssignable = false
+			}
+		}
+		if !allAssignable {
+			dst := make(map[string]any, len(entries))
+			for _, entry := range entries {
+				dst[strings.ToLower(fmt.Sprint(entry.key.Interface()))] = entry.val
+			}
+			return dst
+		}
+		dst := reflect.MakeMapWithSize(rv.Type(), len(entries))
+		for _, entry := range entries {
+			if entry.val != nil {
+				dst.SetMapIndex(entry.key, reflect.ValueOf(entry.val))
 			} else {
-				dst.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				dst.SetMapIndex(entry.key, reflect.Zero(elemType))
 			}
 		}
 		return dst.Interface()

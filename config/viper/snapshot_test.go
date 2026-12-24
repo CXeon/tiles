@@ -223,6 +223,8 @@ func TestSnapshotTypedGettersAndBoundaryTypeMismatch(t *testing.T) {
 				"int_num":   42,
 				"int_f":     3.0,
 				"int_str":   "8080",
+				"int_hex":   "0x10",
+				"int_oct":   "010",
 				"bool_t":    true,
 				"bool_st":   "true",
 				"bool_s1":   "1",
@@ -260,6 +262,8 @@ func TestSnapshotTypedGettersAndBoundaryTypeMismatch(t *testing.T) {
 			{"int_num", 42},
 			{"int_f", 3},
 			{"int_str", 8080},
+			{"int_hex", 16},
+			{"int_oct", 8},
 			{"int64_v", 123},
 			{"uint64_v", 456},
 		} {
@@ -344,6 +348,7 @@ func TestSnapshotTypedGettersAndBoundaryTypeMismatch(t *testing.T) {
 			{"non-integer float", 3.14, ""},
 			{"bool", true, ""},
 			{"non-numeric string", "secret-not-int", "secret-not-int"},
+			{"invalid octal string", "08", "08"},
 			{"uint64 max", uint64(math.MaxUint64), ""},
 			{"float64 out of int range", float64(1e30), ""},
 			{"float64 NaN", math.NaN(), ""},
@@ -646,5 +651,96 @@ func TestDiffSnapshotsEffectiveValuesAndContainerSafety(t *testing.T) {
 			{Key: "added", ChangeType: config.ChangeTypeAdded},
 			{Key: "removed", ChangeType: config.ChangeTypeDeleted},
 		}, ev.Changes)
+	})
+}
+
+func TestSnapshotTypedContainerNormalizationAndDeepCopy(t *testing.T) {
+	t.Run("slice of map[any]any widens safely without panic and isolates mutations", func(t *testing.T) {
+		orig := []map[any]any{
+			{
+				"Host":   "a",
+				"Nested": map[any]any{"Key": "v"},
+			},
+			nil,
+		}
+
+		got := normalizeValue(orig)
+		normalized, ok := got.([]any)
+		require.True(t, ok, "expected []any, got %T", got)
+		require.Len(t, normalized, 2)
+
+		first, ok := normalized[0].(map[string]any)
+		require.True(t, ok, "expected map[string]any, got %T", normalized[0])
+		assert.Equal(t, "a", first["host"])
+		assert.Equal(t, map[string]any{"key": "v"}, first["nested"])
+
+		second, ok := normalized[1].(map[string]any)
+		require.True(t, ok, "expected map[string]any, got %T", normalized[1])
+		assert.Empty(t, second)
+
+		// Mutate normalized copy and confirm original is untouched.
+		first["host"] = "mutated"
+		first["nested"].(map[string]any)["key"] = "mutated-key"
+		assert.Equal(t, "a", orig[0]["Host"])
+		assert.Equal(t, "v", orig[0]["Nested"].(map[any]any)["Key"])
+	})
+
+	t.Run("map[string]map[any]any widens safely without panic and isolates mutations", func(t *testing.T) {
+		orig := map[string]map[any]any{
+			"Primary": {"Host": "db1"},
+			"Empty":   nil,
+		}
+
+		got := normalizeValue(orig)
+		normalized, ok := got.(map[string]any)
+		require.True(t, ok, "expected map[string]any, got %T", got)
+		assert.Equal(t, map[string]any{"host": "db1"}, normalized["primary"])
+		assert.Equal(t, map[string]any{}, normalized["empty"])
+
+		// Mutate normalized copy and confirm original is untouched.
+		normalized["primary"].(map[string]any)["host"] = "mutated"
+		assert.Equal(t, "db1", orig["Primary"]["Host"])
+	})
+
+	t.Run("typed slices and maps preserve types and deep-copy isolation", func(t *testing.T) {
+		origInts := []int{1, 2, 3}
+		origMap := map[string]int{"a": 1, "b": 2}
+
+		normInts := normalizeValue(origInts).([]int)
+		normMap := normalizeValue(origMap).(map[string]int)
+		assert.Equal(t, []int{1, 2, 3}, normInts)
+		assert.Equal(t, map[string]int{"a": 1, "b": 2}, normMap)
+
+		normInts[0] = 99
+		normMap["a"] = 99
+		assert.Equal(t, []int{1, 2, 3}, origInts)
+		assert.Equal(t, map[string]int{"a": 1, "b": 2}, origMap)
+
+		snap := &snapshot{
+			fileData: map[string]any{
+				"ints": []int{10, 20},
+				"nums": map[string]int{"x": 100},
+			},
+		}
+
+		rawInts, err := snap.get("ints", nil)
+		require.NoError(t, err)
+		gotInts, ok := rawInts.([]int)
+		require.True(t, ok, "expected []int, got %T", rawInts)
+		gotInts[0] = -1
+
+		rawNums, err := snap.get("nums", nil)
+		require.NoError(t, err)
+		gotNums, ok := rawNums.(map[string]int)
+		require.True(t, ok, "expected map[string]int, got %T", rawNums)
+		gotNums["x"] = -1
+
+		rawIntsAgain, err := snap.get("ints", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []int{10, 20}, rawIntsAgain)
+
+		rawNumsAgain, err := snap.get("nums", nil)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"x": 100}, rawNumsAgain)
 	})
 }
