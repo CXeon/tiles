@@ -175,7 +175,7 @@ type Config struct {
 | 变量 | 来源包 | 触发场景 |
 |------|--------|----------|
 | `config.ErrNotLoaded` | `github.com/CXeon/tiles/config` | 未调用 `Load(ctx)` 就调用 `Has` / `Get*` / `Unmarshal*` / `Watch` |
-| `config.ErrKeyNotFound` | `github.com/CXeon/tiles/config` | 查询的 `key` 未在主配置文件中声明，或 `UnmarshalKey` 目标值为 `nil` |
+| `config.ErrKeyNotFound` | `github.com/CXeon/tiles/config` | 查询的 `key` 未在主配置文件中声明，或 `UnmarshalKey` 对应的配置有效值为 `nil` |
 | `config.ErrClientClosed` | `github.com/CXeon/tiles/config` | 客户端调用 `Close(ctx)` 后再调用 `Load(ctx)` 或 `Watch` |
 | `config.ErrTypeMismatch` | `github.com/CXeon/tiles/config` | `GetString` / `GetInt` / `GetBool` / `GetFloat64` 无法将配置值转换为目标类型 |
 | `viper.ErrDecodeConfig` | `github.com/CXeon/tiles/config/viper` | `Unmarshal` 或 `UnmarshalKey` 解码到目标结构体失败 |

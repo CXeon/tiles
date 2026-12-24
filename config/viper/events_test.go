@@ -298,3 +298,57 @@ func TestEventQueueStopsOnContextCancel(t *testing.T) {
 		assert.False(t, q3.enqueue(queuedEvent{event: &config.ChangeEvent{}}))
 	})
 }
+
+func TestEventQueueIsolatesEventChangesBetweenHandlers(t *testing.T) {
+	q := newEventQueue()
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go q.run(ctx, done)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var h1Called bool
+	var h2Changes []config.Change
+	want := []config.Change{
+		{Key: "app.name", ChangeType: config.ChangeTypeModified},
+		{Key: "app.port", ChangeType: config.ChangeTypeAdded},
+	}
+	ev := &config.ChangeEvent{
+		Changes: []config.Change{
+			{Key: "app.name", ChangeType: config.ChangeTypeModified},
+			{Key: "app.port", ChangeType: config.ChangeTypeAdded},
+		},
+	}
+
+	require.True(t, q.enqueue(queuedEvent{
+		event: ev,
+		handlers: []config.ChangeHandler{
+			func(got *config.ChangeEvent) {
+				defer wg.Done()
+				h1Called = true
+				if got != nil && len(got.Changes) > 0 {
+					got.Changes[0] = config.Change{Key: "mutated", ChangeType: config.ChangeTypeDeleted}
+					got.Changes = got.Changes[:1]
+				}
+			},
+			func(got *config.ChangeEvent) {
+				defer wg.Done()
+				if got != nil {
+					h2Changes = append([]config.Change(nil), got.Changes...)
+				}
+			},
+		},
+	}))
+
+	waitWG(t, &wg, "both handlers receive event")
+
+	assert.True(t, h1Called)
+	assert.Equal(t, want, h2Changes)
+	assert.Equal(t, want, ev.Changes)
+
+	q.close()
+	waitCh(t, done, "worker exit after close")
+}

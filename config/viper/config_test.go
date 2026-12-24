@@ -115,6 +115,26 @@ app:
 		}
 	})
 
+	t.Run("Close before Load is idempotent and prevents subsequent Load", func(t *testing.T) {
+		c := New(Config{
+			ConfigPaths: []string{dir},
+			ConfigName:  "config",
+		})
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("first Close before Load error = %v", err)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatalf("second Close before Load error = %v", err)
+		}
+		if err := c.Load(context.Background()); !errors.Is(err, config.ErrClientClosed) {
+			t.Fatalf("Load after Close error = %v, want %v", err, config.ErrClientClosed)
+		}
+		if err := c.Watch(func(*config.ChangeEvent) {}); !errors.Is(err, config.ErrClientClosed) {
+			t.Fatalf("Watch after Close error = %v, want %v", err, config.ErrClientClosed)
+		}
+		assertAllReadsErr(t, c, config.ErrNotLoaded)
+	})
+
 	t.Run("empty ConfigName and missing file fail Load", func(t *testing.T) {
 		emptyName := New(Config{ConfigPaths: []string{dir}})
 		if err := emptyName.Load(context.Background()); err == nil {
@@ -693,14 +713,29 @@ app:
 		closeDone <- c.Close(closeCtx)
 	}()
 
-	// Concurrent reads must return immediately with the last snapshot while Close is waiting.
+	// Keep concurrent reads looping until closeDone fires so reads actively run while Close is blocked.
+	stopReads := make(chan struct{})
+	var stopOnce sync.Once
+	stopReaders := func() {
+		stopOnce.Do(func() {
+			close(stopReads)
+		})
+	}
+	defer stopReaders()
+
 	var wg sync.WaitGroup
 	readErrCh := make(chan error, 4)
+	var readCount atomic.Int64
 	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 20 {
+			for {
+				select {
+				case <-stopReads:
+					return
+				default:
+				}
 				name, err := c.GetString("app.name")
 				if err != nil {
 					readErrCh <- fmt.Errorf("GetString: %w", err)
@@ -724,6 +759,7 @@ app:
 					readErrCh <- fmt.Errorf("Unmarshal = %+v, want updated/9090", payload.App)
 					return
 				}
+				readCount.Add(1)
 			}
 		}()
 	}
@@ -735,6 +771,18 @@ app:
 	}()
 
 	select {
+	case err := <-closeDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			stopReaders()
+			t.Fatalf("first Close error = %v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(2 * time.Second):
+		stopReaders()
+		t.Fatal("first Close did not honor timeout")
+	}
+	stopReaders()
+
+	select {
 	case <-readsDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("concurrent reads blocked during Close timeout")
@@ -743,22 +791,29 @@ app:
 	for err := range readErrCh {
 		t.Fatalf("concurrent read failed: %v", err)
 	}
-
-	select {
-	case err := <-closeDone:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Close error = %v, want %v", err, context.DeadlineExceeded)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close did not honor timeout")
+	if readCount.Load() == 0 {
+		t.Fatal("expected concurrent reads to complete while Close was blocked")
 	}
 
 	// Watcher must already have exited cleanly even though the slow handler is still blocked.
 	assertClosed(t, watcherDone, "watcher.done", 2*time.Second)
 
-	// Releasing the blocked handler allows eventQueue goroutine to exit cleanly.
+	// Retrying Close while the handler is still blocked must keep waiting and return DeadlineExceeded.
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer retryCancel()
+	if err := c.Close(retryCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second Close while handler blocked error = %v, want %v", err, context.DeadlineExceeded)
+	}
+
+	// Releasing the blocked handler allows a subsequent Close to complete cleanly.
 	released = true
 	close(release)
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer finalCancel()
+	if err := c.Close(finalCtx); err != nil {
+		t.Fatalf("final Close after handler release error = %v, want nil", err)
+	}
+	assertClosed(t, watcherDone, "watcher.done", 2*time.Second)
 	assertClosed(t, eventsDone, "eventsDone", 2*time.Second)
 }
 

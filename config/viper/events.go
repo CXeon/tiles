@@ -115,6 +115,7 @@ func (q *eventQueue) run(ctx context.Context, done chan<- struct{}) {
 		if !ok {
 			return
 		}
+		cloneEvent := len(item.handlers) > 1 && item.event != nil
 		for _, h := range item.handlers {
 			if h == nil {
 				continue
@@ -122,7 +123,13 @@ func (q *eventQueue) run(ctx context.Context, done chan<- struct{}) {
 			if q.isStopped(ctx) {
 				return
 			}
-			q.invoke(h, item.event)
+			ev := item.event
+			if cloneEvent {
+				ev = &config.ChangeEvent{
+					Changes: slices.Clone(item.event.Changes),
+				}
+			}
+			q.invoke(h, ev)
 		}
 	}
 }

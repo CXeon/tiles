@@ -281,40 +281,55 @@ func (c *configImpl) Close(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
+	if !c.closed {
+		c.closed = true
+		c.handlers = nil
+		if c.events != nil {
+			c.events.close()
+			c.events = nil
+		}
+		if c.eventsCancel != nil {
+			c.eventsCancel()
+			c.eventsCancel = nil
+		}
 	}
-	c.closed = true
-	c.handlers = nil
 	watcher := c.watcher
-	events := c.events
-	eventsCancel := c.eventsCancel
 	eventsDone := c.eventsDone
-	c.watcher = nil
-	c.events = nil
-	c.eventsCancel = nil
-	c.eventsDone = nil
 	c.mu.Unlock()
-
-	if events != nil {
-		events.close()
-	}
-	if eventsCancel != nil {
-		eventsCancel()
-	}
 
 	var stopErr error
 	if watcher != nil {
-		stopErr = watcher.stop(ctx)
+		if err := watcher.stop(ctx); err != nil {
+			stopErr = err
+		} else {
+			c.mu.Lock()
+			if c.watcher == watcher {
+				c.watcher = nil
+			}
+			c.mu.Unlock()
+		}
 	}
 
 	if eventsDone != nil {
 		select {
 		case <-eventsDone:
-		case <-ctx.Done():
-			if stopErr == nil {
-				stopErr = ctx.Err()
+			c.mu.Lock()
+			if c.eventsDone == eventsDone {
+				c.eventsDone = nil
+			}
+			c.mu.Unlock()
+		default:
+			select {
+			case <-eventsDone:
+				c.mu.Lock()
+				if c.eventsDone == eventsDone {
+					c.eventsDone = nil
+				}
+				c.mu.Unlock()
+			case <-ctx.Done():
+				if stopErr == nil {
+					stopErr = ctx.Err()
+				}
 			}
 		}
 	}
