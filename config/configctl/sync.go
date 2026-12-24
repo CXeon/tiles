@@ -1,4 +1,4 @@
-package etcd
+package configctl
 
 import (
 	"context"
@@ -50,41 +50,31 @@ func nextBackoff(cfg Config, current time.Duration) time.Duration {
 	return half + time.Duration(rand.Int64N(int64(half)))
 }
 
-// startSync 启动后台同步 goroutine 和事件 worker，只由 Load 在首次成功
-// 加载后调用一次（二次 Load 在锁内检查 c.loaded 幂等返回，不会再走到
-// 这里）。initialRevision 是 Load 读到快照时的 etcd revision：远端成功
-// 启动的客户端从它的下一个版本开始监听；传 0 表示快照来自本地缓存、
-// 没有可信 revision，循环会先执行 fullSync。两个 goroutine 共享同一个
-// 可取消的根 context，Close 取消它即可同时收掉同步与事件投递。
-func (c *Client) startSync(initialRevision int64) {
+// prepareSyncLocked 在持有 c.mu 时登记后台同步与事件 worker 的状态与依赖，
+// 并返回解锁后启动两个 goroutine 的函数。这样在 loaded 置为 true 的同一
+// 临界区内 syncDone/eventsDone 已就绪，Close 绝不会错过刚刚启动的 worker。
+func (c *Client) prepareSyncLocked(initialRevision int64) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	events := newEventQueue()
 	eventDone := make(chan struct{})
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		cancel()
-		return
-	}
 	c.syncCancel = cancel
 	c.syncDone = done
 	c.events = events
 	c.eventsDone = eventDone
-	// 在锁内固化同步依赖：Close 会并发清空 c.remote/c.cache，而这些副本
-	// 只属于同步 goroutine（clientv3 在 Close 之后调用也只返回错误，不
-	// 会 panic）。Close 先取消 ctx 再关 remote，循环要么看到已取消的
-	// ctx，要么拿到仍然可用的依赖。
+	// 在锁内固化同步依赖：Close 等 syncDone 结束后再关 remote，且从不触碰
+	// 这些副本。
 	c.syncRemote = c.remote
 	c.syncCache = c.cache
 	c.syncCfg = c.cfg
 	c.syncScope = c.scope
-	c.mu.Unlock()
-	go func() {
-		defer close(done)
-		c.syncLoop(ctx, initialRevision)
-	}()
-	go events.run(ctx, eventDone)
+	return func() {
+		go func() {
+			defer close(done)
+			c.syncLoop(ctx, initialRevision)
+		}()
+		go events.run(ctx, eventDone)
+	}
 }
 
 // syncLoop 让内存快照持续收敛到远端 active release：正常路径监听精确的
@@ -96,14 +86,34 @@ func (c *Client) startSync(initialRevision int64) {
 // isTransientRemoteError 的错误分类，因此取消与"暂时性错误回退"语义不会
 // 冲突。
 func (c *Client) syncLoop(ctx context.Context, initialRevision int64) {
-	if c.syncRemote == nil {
-		return
-	}
 	revision := initialRevision
 	var backoff time.Duration
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		if c.syncRemote == nil {
+			// 启动阶段启用了鉴权且 etcd 暂不可达时，建连会延迟到此重试；
+			// 成功后登记到 c.remote 以便 Close 统一释放。
+			remote, err := newRemoteStore(ctx, c.syncCfg)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if !c.retrySoon(ctx, &backoff) {
+					return
+				}
+				continue
+			}
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				_ = remote.close()
+				return
+			}
+			c.setRemoteLocked(remote)
+			c.syncRemote = remote
+			c.mu.Unlock()
 		}
 		if revision <= 0 {
 			// 缓存启动或失败恢复：没有可信 revision，先全量同步。
@@ -138,7 +148,7 @@ func (c *Client) consumeWatch(ctx context.Context, startRevision int64) error {
 	// gRPC 流上，长驻进程反复中断会不断累积。
 	wctx, wcancel := context.WithCancel(ctx)
 	defer wcancel()
-	watchChan, err := c.syncRemote.watchActive(wctx, c.syncScope.ProjectScope, startRevision)
+	watchChan, err := c.syncRemote.watchActive(wctx, c.syncScope, startRevision)
 	if err != nil {
 		// watchActive 只在 active 键校验失败时报错；这里显式把它作为同步
 		// 失败上抛给退避重试路径，绝不转换成静默关闭的 channel。
@@ -155,19 +165,22 @@ func (c *Client) consumeWatch(ctx context.Context, startRevision int64) error {
 			if err := resp.Err(); err != nil {
 				return nil
 			}
+			if len(resp.Events) == 0 {
+				continue
+			}
 			for _, event := range resp.Events {
 				if event.Type != mvccpb.PUT {
 					// active 指针被删除：保留快照，交给 fullSync 判断。
 					return nil
 				}
-				// active 指向新 release：读取并应用最新状态。读取或持久化
-				// 失败同样回到 fullSync 重试路径。
-				if _, err := c.fullSync(ctx); err != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					return nil
+			}
+			// 单批 WatchResponse 中可能包含连续多个 PUT 事件，只需执行一次
+			// fullSync 即可收敛到当前最新 active release。
+			if _, err := c.fullSync(ctx); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
+				return nil
 			}
 		}
 	}
@@ -197,7 +210,7 @@ func (c *Client) fullSync(ctx context.Context) (int64, error) {
 // 不阻塞下一次远端同步。错误文本只含 release ID，不携带配置值。
 func (c *Client) applyRemote(next remoteSnapshot) error {
 	if next.snapshot == nil || next.snapshot.releaseID == "" {
-		return errors.New("etcd config: refusing snapshot without release id")
+		return errors.New("configctl config: refusing snapshot without release id")
 	}
 	c.mu.RLock()
 	current := c.snapshot
@@ -216,7 +229,7 @@ func (c *Client) applyRemote(next remoteSnapshot) error {
 		return nil
 	}
 	if err := c.syncCache.save(next.snapshot); err != nil {
-		return fmt.Errorf("etcd config: persist release %s: %w", next.snapshot.releaseID, err)
+		return fmt.Errorf("configctl config: persist release %s: %w", next.snapshot.releaseID, err)
 	}
 	c.mu.Lock()
 	if c.closed {

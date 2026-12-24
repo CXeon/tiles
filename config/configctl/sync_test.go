@@ -1,4 +1,4 @@
-package etcd
+package configctl
 
 import (
 	"context"
@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/CXeon/tiles/internal/configdist"
+	"github.com/CXeon/tiles/config"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func TestActiveChangeReplacesSnapshotWithoutCallingWatch(t *testing.T) {
@@ -18,11 +19,12 @@ func TestActiveChangeReplacesSnapshotWithoutCallingWatch(t *testing.T) {
 	scope := testScope()
 	putRelease(t, raw, scope, releaseOne, `{"feature":{"enabled":false}}`)
 	client := New(testClientConfig(t, endpoints, scope))
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 	putRelease(t, raw, scope, releaseTwo, `{"feature":{"enabled":true}}`)
 	require.Eventually(t, func() bool {
-		return client.GetBool("feature.enabled") && client.Status().ReleaseID == releaseTwo
+		enabled, err := client.GetBool("feature.enabled")
+		return err == nil && enabled && client.Status().ReleaseID == releaseTwo
 	}, 5*time.Second, 20*time.Millisecond)
 	// The replacement must be durable before it is visible: the cache file
 	// holds releaseTwo.
@@ -39,14 +41,17 @@ func TestCacheStartedClientConvergesWhenEtcdReturns(t *testing.T) {
 	require.NoError(t, newDiskCache(cfg.CachePath).save(mustSnapshotWithRelease(t, releaseCached, `{"value":"old"}`)))
 	server.Stop()
 	client := New(cfg)
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
-	require.Equal(t, "old", client.GetString("value"))
+	val, err := client.GetString("value")
+	require.NoError(t, err)
+	require.Equal(t, "old", val)
 	require.True(t, client.Status().Stale)
 	server.Start()
 	putRelease(t, server.Client(t), cfg.Scope, releaseTwo, `{"value":"new"}`)
 	require.Eventually(t, func() bool {
-		return client.GetString("value") == "new" && !client.Status().Stale
+		v, e := client.GetString("value")
+		return e == nil && v == "new" && !client.Status().Stale
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -66,14 +71,15 @@ func TestWatchHandoffDoesNotMissActiveUpdate(t *testing.T) {
 	scope := testScope()
 	putRelease(t, raw, scope, releaseOne, `{"handoff":"one"}`)
 	client := New(testClientConfig(t, endpoints, scope))
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 	// Flip active immediately after Load returns: the sync loop may not have
 	// opened its watch yet, but watching from initialRevision+1 must still
 	// deliver the change that happened between the Load Get and the watch.
 	putRelease(t, raw, scope, releaseTwo, `{"handoff":"two"}`)
 	require.Eventually(t, func() bool {
-		return client.GetString("handoff") == "two" && client.Status().ReleaseID == releaseTwo
+		v, err := client.GetString("handoff")
+		return err == nil && v == "two" && client.Status().ReleaseID == releaseTwo
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -83,17 +89,20 @@ func TestInvalidNewReleaseKeepsCurrentSnapshot(t *testing.T) {
 	scope := testScope()
 	putRelease(t, raw, scope, releaseOne, `{"flag":true}`)
 	client := New(testClientConfig(t, endpoints, scope))
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 	// Point active at a release that carries no config key for this scope.
 	putActive(t, raw, scope, releaseTwo)
 	waitFailedSyncs(t, client)
 	require.Equal(t, releaseOne, client.Status().ReleaseID)
-	require.True(t, client.GetBool("flag"))
+	flag, err := client.GetBool("flag")
+	require.NoError(t, err)
+	require.True(t, flag)
 	// The loop must stay alive and converge once a valid release appears.
 	putRelease(t, raw, scope, releaseThree, `{"flag":false}`)
 	require.Eventually(t, func() bool {
-		return !client.GetBool("flag") && client.Status().ReleaseID == releaseThree
+		f, e := client.GetBool("flag")
+		return e == nil && !f && client.Status().ReleaseID == releaseThree
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -103,20 +112,23 @@ func TestDeletedActiveKeepsCurrentSnapshotAndResyncs(t *testing.T) {
 	scope := testScope()
 	putRelease(t, raw, scope, releaseOne, `{"n":1}`)
 	client := New(testClientConfig(t, endpoints, scope))
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
-	activeKey, err := configdist.ActiveKey(runtimeScopeFrom(scope).ProjectScope)
+	aKey, err := activeKey(scope)
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err = raw.Delete(ctx, activeKey)
+	_, err = raw.Delete(ctx, aKey)
 	require.NoError(t, err)
 	waitFailedSyncs(t, client)
 	require.Equal(t, releaseOne, client.Status().ReleaseID)
-	require.Equal(t, 1, client.GetInt("n"))
+	n, err := client.GetInt("n")
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 	putRelease(t, raw, scope, releaseTwo, `{"n":2}`)
 	require.Eventually(t, func() bool {
-		return client.GetInt("n") == 2 && client.Status().ReleaseID == releaseTwo
+		v, e := client.GetInt("n")
+		return e == nil && v == 2 && client.Status().ReleaseID == releaseTwo
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -129,9 +141,11 @@ func TestCacheWriteFailureRejectsNewInMemorySnapshot(t *testing.T) {
 	dir := t.TempDir()
 	cfg.CachePath = filepath.Join(dir, "private", "application.json")
 	client := New(cfg)
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
-	require.Equal(t, "one", client.GetString("secret"))
+	secret, err := client.GetString("secret")
+	require.NoError(t, err)
+	require.Equal(t, "one", secret)
 	// Break the cache directory deterministically (independent of the OS
 	// user): replace it with a regular file so save()'s MkdirAll fails.
 	require.NoError(t, os.RemoveAll(dir))
@@ -140,7 +154,9 @@ func TestCacheWriteFailureRejectsNewInMemorySnapshot(t *testing.T) {
 	waitFailedSyncs(t, client)
 	// A release that cannot be persisted must never reach memory.
 	require.Equal(t, releaseOne, client.Status().ReleaseID)
-	require.Equal(t, "one", client.GetString("secret"))
+	secret, err = client.GetString("secret")
+	require.NoError(t, err)
+	require.Equal(t, "one", secret)
 }
 
 func TestApplyRemoteNoOpBranchRefreshesStatusWithoutCacheWrite(t *testing.T) {
@@ -157,7 +173,7 @@ func TestApplyRemoteNoOpBranchRefreshesStatusWithoutCacheWrite(t *testing.T) {
 
 	// The same release and checksum arrives from etcd: the snapshot was just
 	// re-confirmed, so Stale must clear and LastSuccessfulSync advance, while
-	// the cache is not rewritten and no event is disturbed (task 6).
+	// the cache is not rewritten and no event is disturbed.
 	confirmed, err := newSnapshot(releaseOne, []byte(`{"a":1}`), false, time.Now())
 	require.NoError(t, err)
 	require.NoError(t, client.applyRemote(remoteSnapshot{snapshot: confirmed}))
@@ -182,7 +198,7 @@ func TestSecondLoadIsIdempotentNoOp(t *testing.T) {
 	scope := testScope()
 	putRelease(t, raw, scope, releaseOne, `{"v":1}`)
 	client := New(testClientConfig(t, endpoints, scope))
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 	beforeCache, err := os.ReadFile(client.cfg.CachePath)
 	require.NoError(t, err)
@@ -190,7 +206,7 @@ func TestSecondLoadIsIdempotentNoOp(t *testing.T) {
 	// A second Load must be an idempotent no-op: nil return, no re-load, no
 	// cache rewrite, and no second sync loop whose field writes would race
 	// the live loop's unlocked reads.
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	require.Equal(t, beforeStatus, client.Status())
 	afterCache, err := os.ReadFile(client.cfg.CachePath)
 	require.NoError(t, err)
@@ -198,7 +214,8 @@ func TestSecondLoadIsIdempotentNoOp(t *testing.T) {
 	// The one live sync loop keeps converging afterwards.
 	putRelease(t, raw, scope, releaseTwo, `{"v":2}`)
 	require.Eventually(t, func() bool {
-		return client.GetInt("v") == 2 && client.Status().ReleaseID == releaseTwo
+		v, e := client.GetInt("v")
+		return e == nil && v == 2 && client.Status().ReleaseID == releaseTwo
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -219,25 +236,27 @@ func TestConcurrentFirstLoadPublishesExactlyOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-barrier
-			results[i] = client.Load()
+			results[i] = client.Load(context.Background())
 		}()
 	}
 	close(barrier)
 	wg.Wait()
 	// Every concurrent Load agrees: success, one consistent published
-	// snapshot, and no sync failure (a second started loop would watch over
-	// a remote that setRemoteLocked just closed and go into retry backoff).
+	// snapshot, and no sync failure.
 	for _, err := range results {
 		require.NoError(t, err)
 	}
 	require.Equal(t, releaseOne, client.Status().ReleaseID)
-	require.Equal(t, 1, client.GetInt("v"))
+	v, err := client.GetInt("v")
+	require.NoError(t, err)
+	require.Equal(t, 1, v)
 	require.False(t, client.Status().Stale)
 	require.Equal(t, int64(0), client.failedSyncs.Load())
 	// The single live sync loop keeps converging afterwards.
 	putRelease(t, raw, scope, releaseTwo, `{"v":2}`)
 	require.Eventually(t, func() bool {
-		return client.GetInt("v") == 2 && client.Status().ReleaseID == releaseTwo
+		val, e := client.GetInt("v")
+		return e == nil && val == 2 && client.Status().ReleaseID == releaseTwo
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -247,7 +266,7 @@ func TestCacheStartedClientClearsStaleWhenReleaseUnchanged(t *testing.T) {
 	require.NoError(t, newDiskCache(cfg.CachePath).save(mustSnapshotWithRelease(t, releaseCached, `{"value":"old"}`)))
 	server.Stop()
 	client := New(cfg)
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 	require.True(t, client.Status().Stale)
 	beforeCache, err := os.ReadFile(cfg.CachePath)
@@ -259,7 +278,9 @@ func TestCacheStartedClientClearsStaleWhenReleaseUnchanged(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return !client.Status().Stale && client.Status().ReleaseID == releaseCached
 	}, 5*time.Second, 20*time.Millisecond)
-	require.Equal(t, "old", client.GetString("value"))
+	val, err := client.GetString("value")
+	require.NoError(t, err)
+	require.Equal(t, "old", val)
 	afterCache, err := os.ReadFile(cfg.CachePath)
 	require.NoError(t, err)
 	require.Equal(t, beforeCache, afterCache, "unchanged release must not rewrite the cache")
@@ -276,4 +297,69 @@ func TestNextBackoffGrowsExponentiallyAndCaps(t *testing.T) {
 		distinct[delay] = true
 	}
 	require.Greater(t, len(distinct), 1, "capped retries must still jitter")
+}
+
+func TestAuthenticatedClientFallsBackToCacheWhenEtcdDownAndConvergesOnRecovery(t *testing.T) {
+	server := newRestartableEtcd(t)
+	scope := testScope()
+
+	// Enable etcd auth (root user) and publish releaseTwo before taking etcd down.
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer setupCancel()
+	unauth := server.Client(t)
+	_, err := unauth.UserAdd(setupCtx, "root", "root-pass")
+	require.NoError(t, err)
+	_, err = unauth.RoleAdd(setupCtx, "root")
+	require.NoError(t, err)
+	_, err = unauth.UserGrantRole(setupCtx, "root", "root")
+	require.NoError(t, err)
+	_, err = unauth.AuthEnable(setupCtx)
+	require.NoError(t, err)
+
+	authRaw, err := clientv3.New(clientv3.Config{
+		Endpoints:   server.Endpoints(),
+		DialTimeout: 5 * time.Second,
+		Username:    "root",
+		Password:    "root-pass",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = authRaw.Close() })
+	putRelease(t, authRaw, scope, releaseTwo, `{"value":"authenticated-new"}`)
+
+	// Wrong credentials must fail closed even when a valid local cache exists.
+	badCfg := testClientConfig(t, server.Endpoints(), scope)
+	badCfg.Username = "root"
+	badCfg.Password = "wrong-pass"
+	require.NoError(t, newDiskCache(badCfg.CachePath).save(mustSnapshotWithRelease(t, releaseCached, `{"value":"cached-old"}`)))
+	badClient := New(badCfg)
+	t.Cleanup(func() { _ = badClient.Close(context.Background()) })
+	require.Error(t, badClient.Load(context.Background()))
+	_, err = badClient.GetString("value")
+	require.ErrorIs(t, err, config.ErrNotLoaded)
+
+	// Stop etcd: authenticated client with valid cache must start in stale mode,
+	// then lazily dial and converge once etcd restarts.
+	server.Stop()
+	cfg := testClientConfig(t, server.Endpoints(), scope)
+	cfg.DialTimeout = 2 * time.Second
+	cfg.RequestTimeout = 2 * time.Second
+	cfg.RetryMin = 20 * time.Millisecond
+	cfg.RetryMax = 100 * time.Millisecond
+	cfg.Username = "root"
+	cfg.Password = "root-pass"
+	require.NoError(t, newDiskCache(cfg.CachePath).save(mustSnapshotWithRelease(t, releaseCached, `{"value":"cached-old"}`)))
+
+	client := New(cfg)
+	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+	require.NoError(t, client.Load(context.Background()))
+	val, err := client.GetString("value")
+	require.NoError(t, err)
+	require.Equal(t, "cached-old", val)
+	require.True(t, client.Status().Stale)
+
+	server.Start()
+	require.Eventually(t, func() bool {
+		v, e := client.GetString("value")
+		return e == nil && v == "authenticated-new" && !client.Status().Stale && client.Status().ReleaseID == releaseTwo
+	}, 5*time.Second, 20*time.Millisecond)
 }

@@ -1,12 +1,12 @@
-package etcd
+package configctl
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
-	"github.com/CXeon/tiles/internal/configdist"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,12 +19,14 @@ func TestDiskCacheRoundTripAndPermissions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want.releaseID, got.releaseID)
 	require.True(t, got.stale)
-	fileInfo, err := os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
-	dirInfo, err := os.Stat(filepath.Dir(path))
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		fileInfo, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	}
 }
 
 func TestDiskCacheRejectsChecksumMismatch(t *testing.T) {
@@ -35,11 +37,8 @@ func TestDiskCacheRejectsChecksumMismatch(t *testing.T) {
 
 // TestDiskCacheLoadRejectsInvalidEnvelopesAndPermissions covers every load()
 // rejection branch: schema version, release id format, checksum, non-object
-// payload, file permissions wider than 0600 and directory permissions wider
-// than 0700. The permission checks are the only enforcement point of the
-// plaintext-cache security model, so each case starts from a byte-perfect
-// valid envelope (produced by save itself) and invalidates exactly one
-// aspect.
+// payload, symlinked cache file and (on Unix) file/directory permissions wider
+// than 0600/0700.
 func TestDiskCacheLoadRejectsInvalidEnvelopesAndPermissions(t *testing.T) {
 	validPath := filepath.Join(t.TempDir(), "application.json")
 	require.NoError(t, newDiskCache(validPath).save(mustSnapshotWithRelease(t, releaseOne, `{"server":{"port":8081}}`)))
@@ -66,24 +65,46 @@ func TestDiskCacheLoadRejectsInvalidEnvelopesAndPermissions(t *testing.T) {
 		require.NoError(t, os.Chmod(filepath.Dir(path), 0o755))
 		return path
 	}
+	symlinkFile := func() string {
+		target := writeCacheFixture(t, string(valid))
+		linkDir := filepath.Join(t.TempDir(), "private")
+		require.NoError(t, os.MkdirAll(linkDir, 0o700))
+		require.NoError(t, os.Chmod(linkDir, 0o700))
+		link := filepath.Join(linkDir, "application.json")
+		require.NoError(t, os.Symlink(target, link))
+		return link
+	}
 
 	cases := []struct {
-		name    string
-		fixture string
+		name     string
+		unixOnly bool
+		fixture  func() string
 	}{
-		{"unsupported schema version", mutate(func(e *cacheEnvelope) { e.SchemaVersion = cacheSchemaVersion + 1 })},
-		{"malformed release id", mutate(func(e *cacheEnvelope) { e.ReleaseID = "not-a-git-object-id" })},
-		{"checksum mismatch", mutate(func(e *cacheEnvelope) { e.SHA256 = "bad" })},
-		{"non-object payload", mutate(func(e *cacheEnvelope) {
-			e.Data = json.RawMessage(`[1,2,3]`)
-			e.SHA256 = configdist.Checksum(e.Data)
-		})},
-		{"file permissions wider than 0600", relaxFile()},
-		{"directory permissions wider than 0700", relaxDir()},
+		{"unsupported schema version", false, func() string {
+			return mutate(func(e *cacheEnvelope) { e.SchemaVersion = cacheSchemaVersion + 1 })
+		}},
+		{"malformed release id", false, func() string {
+			return mutate(func(e *cacheEnvelope) { e.ReleaseID = "not-a-git-object-id" })
+		}},
+		{"checksum mismatch", false, func() string {
+			return mutate(func(e *cacheEnvelope) { e.SHA256 = "bad" })
+		}},
+		{"non-object payload", false, func() string {
+			return mutate(func(e *cacheEnvelope) {
+				e.Data = json.RawMessage(`[1,2,3]`)
+				e.SHA256 = checksum(e.Data)
+			})
+		}},
+		{"file permissions wider than 0600", true, relaxFile},
+		{"directory permissions wider than 0700", true, relaxDir},
+		{"symlinked cache file", true, symlinkFile},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := newDiskCache(tc.fixture).load()
+			if tc.unixOnly && runtime.GOOS == "windows" {
+				t.Skip("Unix-only permission/symlink test")
+			}
+			_, err := newDiskCache(tc.fixture()).load()
 			require.ErrorIs(t, err, ErrInvalidCache)
 		})
 	}

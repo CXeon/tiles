@@ -1,4 +1,4 @@
-package etcd
+package configctl
 
 import (
 	"encoding/json"
@@ -6,23 +6,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"time"
-
-	"github.com/CXeon/tiles/internal/configdist"
 )
 
 // ErrInvalidCache 报告本地缓存文件违反缓存协议（schema 版本、release ID、
-// 校验和、载荷结构或文件权限）。错误文本只描述原因类别，不携带任何配置值。
+// 校验和、载荷结构、符号链接或文件权限）。错误文本只描述原因类别，不携带
+// 任何配置值。
 var ErrInvalidCache = errors.New("invalid configuration cache")
 
 // cacheSchemaVersion 是 save 写入且 load 唯一接受的缓存封装 schema 版本。
 const cacheSchemaVersion = 1
-
-// cacheReleaseIDPattern 与 internal/configdist 的 release ID 规则一致
-// （小写 git object id）。该规则在 configdist 中未导出，且缓存校验不应
-// 依赖 keyspace API，故在此镜像一份；两处必须同步修改。
-var cacheReleaseIDPattern = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 // cacheEnvelope 是本地缓存的带版本封装：载荷原文（data）连同其校验和与
 // 所属 release 一起持久化，load 据此验证缓存的完整性。
@@ -44,18 +37,13 @@ func newDiskCache(path string) *diskCache {
 	return &diskCache{path: path}
 }
 
-// save 原子地持久化快照 s：确保直接父目录为 0700，在同目录写入 0600 的
-// 临时文件，Sync 并关闭后重命名为目标文件，把目标权限设为 0600，最后
-// 同步父目录。任何失败只删除本次创建的那个临时文件，绝不触碰既有目标
-// 文件，读者因此只会看到完整写入的缓存。
+// save 原子地持久化快照 s：确保直接父目录存在（Unix 下为 0700），在同目录
+// 写入临时文件（Unix 下收紧为 0600），Sync 并关闭后重命名为目标文件，最后
+// 在 Unix 下同步父目录。任何失败只删除本次创建的那个临时文件，绝不触碰
+// 既有目标文件，读者因此只会看到完整写入的缓存。
 func (c *diskCache) save(s *snapshot) error {
 	dir := filepath.Dir(c.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	// MkdirAll 的 perm 会被 umask 收紧，也不会收紧已存在目录，因此显式
-	// Chmod 保证直接父目录始终为 0700。
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := ensureCacheDir(dir); err != nil {
 		return err
 	}
 	// canonical 与落盘后 data 字段的字节完全一致（编码/解码往返不变），
@@ -67,7 +55,7 @@ func (c *diskCache) save(s *snapshot) error {
 	encoded, err := json.Marshal(cacheEnvelope{
 		SchemaVersion: cacheSchemaVersion,
 		ReleaseID:     s.releaseID,
-		SHA256:        configdist.Checksum(canonical),
+		SHA256:        checksum(canonical),
 		SavedAt:       time.Now(),
 		Data:          canonical,
 	})
@@ -80,6 +68,11 @@ func (c *diskCache) save(s *snapshot) error {
 		return err
 	}
 	tempPath := temp.Name()
+	if err := restrictCacheFile(temp); err != nil {
+		temp.Close()
+		os.Remove(tempPath)
+		return err
+	}
 	if _, err := temp.Write(encoded); err != nil {
 		temp.Close()
 		os.Remove(tempPath)
@@ -98,18 +91,14 @@ func (c *diskCache) save(s *snapshot) error {
 		os.Remove(tempPath)
 		return err
 	}
-	if err := os.Chmod(c.path, 0o600); err != nil {
-		return err
-	}
 	return syncDir(dir)
 }
 
 // load 读取并校验缓存的快照。schema 版本错误、release ID 为空或格式
-// 无效、校验和不匹配、JSON 根节点不是有效对象、缓存文件权限宽于 0600
-// 或直接父目录权限宽于 0700，均返回 ErrInvalidCache；文件不存在等 IO
-// 错误原样返回，由调用方决定是否执行完整加载。从缓存加载的快照总是
-// 标记为过期（stale=true），loadedAt 取封装中的 SavedAt 以保留快照的
-// 持久化时间。
+// 无效、校验和不匹配、JSON 根节点不是有效对象、存在符号链接或（Unix 下）
+// 文件权限宽于 0600 / 直接父目录权限宽于 0700，均返回 ErrInvalidCache；
+// 文件不存在等 IO 错误原样返回。从缓存加载的快照总是标记为过期
+// （stale=true），loadedAt 取封装中的 SavedAt 以保留快照的持久化时间。
 func (c *diskCache) load() (*snapshot, error) {
 	if err := checkCachePermissions(c.path); err != nil {
 		return nil, err
@@ -125,10 +114,10 @@ func (c *diskCache) load() (*snapshot, error) {
 	if envelope.SchemaVersion != cacheSchemaVersion {
 		return nil, fmt.Errorf("%w: unsupported schema version %d", ErrInvalidCache, envelope.SchemaVersion)
 	}
-	if !cacheReleaseIDPattern.MatchString(envelope.ReleaseID) {
+	if err := validateReleaseID(envelope.ReleaseID); err != nil {
 		return nil, fmt.Errorf("%w: release id is missing or malformed", ErrInvalidCache)
 	}
-	if envelope.SHA256 != configdist.Checksum(envelope.Data) {
+	if envelope.SHA256 != checksum(envelope.Data) {
 		return nil, fmt.Errorf("%w: checksum mismatch", ErrInvalidCache)
 	}
 	snap, err := newSnapshot(envelope.ReleaseID, envelope.Data, true, envelope.SavedAt)
@@ -138,32 +127,22 @@ func (c *diskCache) load() (*snapshot, error) {
 	return snap, nil
 }
 
-// checkCachePermissions 拒绝权限宽于 0600 的缓存文件或宽于 0700 的直接
-// 父目录：本地缓存是明文，一旦组用户或其他用户可读即视为不可信。
+// checkCachePermissions 拒绝符号链接、非普通文件以及非真实目录；在 Unix
+// 平台上进一步拒绝宽于 0600 的缓存文件或宽于 0700 的直接父目录。
 func checkCachePermissions(path string) error {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if info.Mode().Perm()&^0o600 != 0 {
-		return fmt.Errorf("%w: file permissions are wider than 0600", ErrInvalidCache)
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: cache path must be a regular file", ErrInvalidCache)
 	}
-	dirInfo, err := os.Stat(filepath.Dir(path))
+	dirInfo, err := os.Lstat(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
-	if dirInfo.Mode().Perm()&^0o700 != 0 {
-		return fmt.Errorf("%w: directory permissions are wider than 0700", ErrInvalidCache)
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return fmt.Errorf("%w: cache parent must be a real directory", ErrInvalidCache)
 	}
-	return nil
-}
-
-// syncDir 把目录元数据（rename 的结果）刷到磁盘。
-func syncDir(dir string) error {
-	handle, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer handle.Close()
-	return handle.Sync()
+	return checkPlatformCacheMode(info, dirInfo)
 }

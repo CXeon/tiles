@@ -1,7 +1,8 @@
-package etcd
+package configctl
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -24,6 +25,7 @@ type eventQueue struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
 	items  []queuedEvent
+	head   int
 	closed bool
 
 	// panics 统计被捕获的处理器 panic 次数（atomic，事件 worker 写入）。
@@ -47,57 +49,107 @@ func (q *eventQueue) enqueue(item queuedEvent) bool {
 	if q.closed {
 		return false
 	}
+	item.handlers = slices.Clone(item.handlers)
 	q.items = append(q.items, item)
 	q.cond.Signal()
 	return true
 }
 
 // close 关闭队列并唤醒所有等待者。幂等；此后 enqueue 一律失败，剩余
-// items 不再投递。
+// items 被清空并不再投递。
 func (q *eventQueue) close() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.closed = true
-	q.cond.Broadcast()
+	if !q.closed {
+		q.closed = true
+		q.items = nil
+		q.head = 0
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
 }
 
-// run 是事件 worker 主循环：顺序投递队列中的事件，直到队列被关闭——由
-// Close 显式触发，或由 ctx 结束时下方的伴随 goroutine 触发（sync.Cond
-// 感知不了 context 取消，必须把取消转换成一次 Broadcast 唤醒）。worker
-// 在 deliver 阶段捕获每个处理器的 panic，因此回调崩溃既不会终止 worker
-// 也不会中断其余处理器。ctx 取消或队列关闭后立即返回，未投递的事件
-// 连同队列一起被丢弃。
+func (q *eventQueue) next(ctx context.Context) (queuedEvent, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.head >= len(q.items) && !q.closed && ctx.Err() == nil {
+		q.cond.Wait()
+	}
+	if q.closed || ctx.Err() != nil {
+		return queuedEvent{}, false
+	}
+	item := q.items[q.head]
+	q.items[q.head] = queuedEvent{}
+	q.head++
+	if q.head == len(q.items) {
+		q.items = nil
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.items) {
+		remaining := len(q.items) - q.head
+		copy(q.items, q.items[q.head:])
+		clear(q.items[remaining:])
+		q.items = q.items[:remaining]
+		q.head = 0
+	}
+	return item, true
+}
+
+func (q *eventQueue) isStopped(ctx context.Context) bool {
+	q.mu.Lock()
+	stopped := q.closed || ctx.Err() != nil
+	q.mu.Unlock()
+	return stopped
+}
+
+// run 是事件 worker 主循环：顺序投递队列中的事件，直到队列被关闭或 ctx
+// 取消。worker 在 deliver 阶段为多个处理器隔离事件副本，并捕获每个处理器
+// 的 panic；退出前等待取消监听伴随 goroutine 退出，避免遗留 goroutine。
 func (q *eventQueue) run(ctx context.Context, done chan<- struct{}) {
-	watcherDone := make(chan struct{})
-	defer close(done)
-	defer close(watcherDone)
+	defer func() {
+		if done != nil {
+			close(done)
+		}
+	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
 			q.close()
-		case <-watcherDone:
+		case <-stopWatch:
 		}
 	}()
+	defer func() {
+		q.close()
+		close(stopWatch)
+		<-watchDone
+	}()
+
 	for {
-		q.mu.Lock()
-		for len(q.items) == 0 && !q.closed {
-			q.cond.Wait()
-		}
-		if q.closed {
-			q.mu.Unlock()
+		item, ok := q.next(ctx)
+		if !ok {
 			return
 		}
-		item := q.items[0]
-		q.items = q.items[1:]
-		q.mu.Unlock()
-		q.deliver(item)
-	}
-}
-
-// deliver 按注册顺序把事件交给 item 中的每个处理器。
-func (q *eventQueue) deliver(item queuedEvent) {
-	for _, handler := range item.handlers {
-		q.invoke(handler, item.event)
+		cloneEvent := len(item.handlers) > 1 && item.event != nil
+		for _, handler := range item.handlers {
+			if handler == nil {
+				continue
+			}
+			if q.isStopped(ctx) {
+				return
+			}
+			ev := item.event
+			if cloneEvent {
+				ev = &config.ChangeEvent{
+					Changes: slices.Clone(item.event.Changes),
+				}
+			}
+			q.invoke(handler, ev)
+		}
 	}
 }
 

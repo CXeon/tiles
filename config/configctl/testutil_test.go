@@ -1,4 +1,4 @@
-package etcd
+package configctl
 
 import (
 	"context"
@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/CXeon/tiles/config"
-	"github.com/CXeon/tiles/internal/configdist"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
@@ -203,9 +202,9 @@ func putRelease(t *testing.T, raw *clientv3.Client, scope config.Scope, releaseI
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	configKey, err := configdist.ConfigKey(runtimeScopeFrom(scope), releaseID)
+	cKey, err := configKey(scope, releaseID)
 	require.NoError(t, err)
-	_, err = raw.Put(ctx, configKey, payload)
+	_, err = raw.Put(ctx, cKey, payload)
 	require.NoError(t, err)
 	putActive(t, raw, scope, releaseID)
 }
@@ -216,9 +215,9 @@ func putActive(t *testing.T, raw *clientv3.Client, scope config.Scope, releaseID
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	activeKey, err := configdist.ActiveKey(runtimeScopeFrom(scope).ProjectScope)
+	aKey, err := activeKey(scope)
 	require.NoError(t, err)
-	_, err = raw.Put(ctx, activeKey, releaseID)
+	_, err = raw.Put(ctx, aKey, releaseID)
 	require.NoError(t, err)
 }
 
@@ -262,7 +261,7 @@ func newLoadedTestClient(t *testing.T) (*Client, *clientv3.Client) {
 	scope := testScope()
 	putRelease(t, raw, scope, releaseOne, `{"number":1}`)
 	client := New(testClientConfig(t, endpoints, scope))
-	require.NoError(t, client.Load())
+	require.NoError(t, client.Load(context.Background()))
 	t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
 	return client, raw
 }

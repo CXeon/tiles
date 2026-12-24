@@ -1,6 +1,6 @@
-# Config - Etcd Implementation
+# Config - Configctl Implementation
 
-基于 etcd 的远程配置中心实现，实现 [`config.Config`](../config.go) 接口，面向 GitOps 流程：集中 Git 配置仓库是唯一配置源码，发布器 [`configctl`](../../cmd/configctl/README.md) 校验并编译整个项目的有效配置，以不可变 release 写入 etcd，并通过项目级 `active` 指针原子激活。本客户端读取当前 active release 中自身作用域的有效配置，支持本地快照容灾与热更新。
+面向独立配置发布器 [`configctl`](https://github.com/CXeon/configctl) 的配置中心运行时客户端（底层存储基于 etcd），实现 [`config.Config`](../config.go) 接口。双方通过版本化 etcd 分发协议（[`v1`](https://github.com/CXeon/configctl/blob/main/docs/protocol-v1.md)，固定键空间 `/configctl/v1`）解耦，零代码依赖：集中 Git 配置仓库是唯一配置源码，`configctl` 校验并编译整个项目的有效配置，以不可变 release 写入 etcd 并通过项目级 `active` 指针原子激活；本客户端读取当前 active release 中自身作用域的有效配置，支持本地快照容灾与热更新。
 
 配置的评审、修改和历史追溯都发生在 Git 仓库中；发布到 etcd 的数据是编译后的只读快照。etcd 在此仅作为分发与存储层。
 
@@ -21,10 +21,10 @@ import (
     "log"
 
     baseConfig "github.com/CXeon/tiles/config"
-    etcdconfig "github.com/CXeon/tiles/config/etcd"
+    configctl "github.com/CXeon/tiles/config/configctl"
 )
 
-client := etcdconfig.New(etcdconfig.Config{
+client := configctl.New(configctl.Config{
     Endpoints: []string{"https://etcd.internal:2379"},
     Scope: baseConfig.Scope{
         Env: "prod", Cluster: "china", Company: "acme", Project: "account",
@@ -35,19 +35,26 @@ client := etcdconfig.New(etcdconfig.Config{
 
 // 首次加载：远端优先；etcd 暂时不可用时回退本地最后有效快照，
 // 认证失败、权限不足等永久性错误直接返回，不使用过期快照启动。
-if err := client.Load(); err != nil {
+// 调用方 ctx 被取消或到期时立即返回 ctx.Err()，同样不回退过期快照。
+if err := client.Load(context.Background()); err != nil {
     log.Fatal(err)
 }
 
-// 读取配置并初始化组件
-host := client.GetString("database.host")
-port := client.GetInt("database.port")
+// 读取配置并初始化组件（所有读方法均返回 (T, error)）
+host, err := client.GetString("database.host")
+if err != nil {
+    log.Fatal(err)
+}
+port, err := client.GetInt("database.port")
+if err != nil {
+    log.Fatal(err)
+}
 initDatabase(host, port) // 示例：用读取到的配置值初始化业务组件
 
 // 监听配置变更（Load 成功后客户端已在后台监听 active，这里只是注册回调）
-err := client.Watch(func(event *baseConfig.ChangeEvent) {
+err = client.Watch(func(event *baseConfig.ChangeEvent) {
     for _, change := range event.Changes {
-        // 只输出键与变更类型，不输出配置值
+        // Change 仅携带 Key 与 ChangeType，不携带配置值
         log.Printf("config changed: key=%s type=%s", change.Key, change.ChangeType)
     }
 })
@@ -58,7 +65,7 @@ if err != nil {
 defer client.Close(context.Background())
 ```
 
-`New` 只构造客户端、不建立连接；参数校验与默认值补齐在 `Load` 中进行，配置错误（缺少端点、作用域不完整、缓存路径为空、超时非法等）在调用 `Load` 时以错误返回。`Load` 成功后再次调用是幂等 no-op，失败后可以重试。
+`New` 只构造客户端并深拷贝 `Endpoints` 与 `*tls.Config`，不建立连接；参数校验与默认值补齐在 `Load` 中进行，配置错误（缺少端点、含空端点、作用域不完整、缓存路径为空、超时非法等）在调用 `Load` 时以错误返回。`Load` 成功后再次调用是幂等 no-op，失败后可以重试。
 
 ## 配置说明
 
@@ -127,7 +134,7 @@ if !caPool.AppendCertsFromPEM(caPEM) {
     log.Fatal("invalid CA certificate")
 }
 
-client := etcdconfig.New(etcdconfig.Config{
+client := configctl.New(configctl.Config{
     Endpoints: []string{
         "https://etcd-1.internal:2379",
         "https://etcd-2.internal:2379",
@@ -145,24 +152,24 @@ client := etcdconfig.New(etcdconfig.Config{
 })
 ```
 
-客户端在 `Load` 时克隆传入的 TLS 配置（`New` 只保存引用），加载之后的修改不影响客户端；`New` 与 `Load` 之间修改 `*tls.Config` 会进入客户端。
+客户端在 `New` 时克隆传入的 `Endpoints` 切片与 `*tls.Config`，构造之后的外部修改不会影响客户端。
 
-## 客户端读取的 etcd 键
+## 客户端读取的 etcd 键（协议 v1）
 
-配置中心的键空间为：
+本客户端实现 `configctl` 分发协议 `v1`（`ProtocolVersion = "v1"`，规范见 [protocol-v1.md](https://github.com/CXeon/configctl/blob/main/docs/protocol-v1.md)），固定键空间为：
 
 ```text
-/tiles/config/v1/{env}/{cluster}/{company}/{project}/active
-/tiles/config/v1/{env}/{cluster}/{company}/{project}/releases/{release-id}/manifest
-/tiles/config/v1/{env}/{cluster}/{company}/{project}/releases/{release-id}/{service}/{color}/{namespace}
+/configctl/v1/{env}/{cluster}/{company}/{project}/active
+/configctl/v1/{env}/{cluster}/{company}/{project}/releases/{release-id}/manifest
+/configctl/v1/{env}/{cluster}/{company}/{project}/releases/{release-id}/{service}/{color}/{namespace}
 ```
 
 运行时客户端只执行以下访问（以作用域 `prod/china/acme/account` + `user/clear/application` 为例）：
 
 ```text
-GET   /tiles/config/v1/prod/china/acme/account/active
-GET   /tiles/config/v1/prod/china/acme/account/releases/{release-id}/user/clear/application
-WATCH /tiles/config/v1/prod/china/acme/account/active
+GET   /configctl/v1/prod/china/acme/account/active
+GET   /configctl/v1/prod/china/acme/account/releases/{release-id}/user/clear/application
+WATCH /configctl/v1/prod/china/acme/account/active
 ```
 
 即 `active` 指针 → release ID → 自身 Service/Color/Namespace 的完整有效配置。客户端不访问 Git、不解密 SOPS、不读取公共或服务源文件、不做分层合并——这些都在发布阶段由 `configctl` 完成；`manifest` 键由发布与回滚流程读写校验，运行时客户端不读取。
@@ -171,12 +178,14 @@ WATCH /tiles/config/v1/prod/china/acme/account/active
 
 ## 启动行为：远端优先与缓存回退
 
-`Load()` 先读取 `active` 和当前 release 下自身配置，成功后先落盘本地快照、再替换内存快照。失败路径按错误类别区分：
+`Load(ctx)` 先读取 `active` 和当前 release 下自身配置，成功后先落盘本地快照、再替换内存快照。失败路径按错误类别区分：
 
-| 场景 | 远端读取结果 | 本地缓存 | `Load()` 结果 | `Status().Stale` |
-|------|-------------|---------|--------------|------------------|
+| 场景 | 远端读取结果 | 本地缓存 | `Load(ctx)` 结果 | `Status().Stale` |
+|------|-------------|---------|------------------|------------------|
 | 正常启动 | 成功 | — | `nil` | `false` |
-| etcd 暂时不可用（网络不可达、超时、etcd 不可用） | 暂时性错误 | 有有效快照 | `nil`（回退快照） | `true` |
+| 调用方 `ctx` 被取消或到期 | — | 不读取缓存 | `ctx.Err()` | — |
+| 客户端已关闭 | — | 不读取缓存 | `config.ErrClientClosed` | — |
+| etcd 暂时不可用（网络不可达、单次 `RequestTimeout` 超时、etcd 不可用） | 暂时性错误 | 有有效快照 | `nil`（回退快照） | `true` |
 | etcd 暂时不可用 | 暂时性错误 | 缺失或校验失败 | `ErrNoValidSnapshot` | — |
 | 认证失败、权限不足 | 永久性错误 | 不读取缓存 | 原始错误 | — |
 | 作用域配置错误、`active` 缺失/非法等发布协议错误 | 永久性错误 | 不读取缓存 | 原始错误 | — |
@@ -210,7 +219,7 @@ status := client.Status()
 2. 先把新快照成功写入本地缓存，再原子替换内存快照（写不进缓存的快照不会成为内存状态）；
 3. 事件 worker 把新旧快照逐叶子对比得到的精确 `ChangeEvent` 按注册顺序、按 release 到达顺序投递给已注册的处理器。
 
-`Watch(handler)` 只注册回调，可调用多次；尚未 `Load` 时返回 `ErrNotLoaded`，客户端关闭后返回 `ErrClientClosed`。慢处理器只会积压在 worker 的队列里，不会拖慢远端同步；处理器 panic 被捕获并计数，不会中断其余处理器的投递。`Get*` 与 `Unmarshal*` 始终读取当前内存快照，事件对处理器可见时读取方法已经反映新快照。注意队列**无上界**：处理器持续慢于配置变更速率时，积压事件会使进程内存随时间增长（稳态下处理器应尽快返回，耗时工作交由业务侧自身的队列或 worker 处理）。
+`Watch(handler)` 只注册回调，可调用多次；尚未 `Load` 时返回 `config.ErrNotLoaded`，客户端关闭后返回 `config.ErrClientClosed`。慢处理器只会积压在 worker 的队列里，不会拖慢远端同步；多个处理器收到各自隔离的事件副本；处理器 panic 被捕获并计数，不会中断其余处理器的投递。`Has`、`Get*` 与 `Unmarshal*` 始终读取当前内存快照，事件对处理器可见时读取方法已经反映新快照。注意队列**无上界**：处理器持续慢于配置变更速率时，积压事件会使进程内存随时间增长（稳态下处理器应尽快返回，耗时工作交由业务侧自身的队列或 worker 处理）。
 
 watch 断开、出错或 revision 被 etcd 压缩时，客户端保留当前有效配置并以全量读取恢复，不尝试拼接历史事件，也不清空配置。
 
@@ -239,13 +248,14 @@ err = client.Watch(func(event *baseConfig.ChangeEvent) {
 })
 ```
 
-注意 `UnmarshalKey` 的键语义：键不存在或值为 JSON `null` 时返回 `config.ErrKeyNotFound`（Viper 实现此时静默成功）。依赖可空键的业务应显式区分"键缺失"与"空对象 `{}`"两种情况。
+`Unmarshal` 与 `UnmarshalKey` 使用 `go-viper/mapstructure/v2`（`TagName: "mapstructure"`、`WeaklyTypedInput: true`，内置 `time.Duration` 与逗号分隔切片 decode hook），与 `config/viper` 保持一致；键名严格区分大小写（JSON 原生语义）。键不存在或值为 JSON `null` 时 `UnmarshalKey` 返回 `config.ErrKeyNotFound`。依赖可空键的业务应显式区分"键缺失"与"空对象 `{}`"两种情况。
 
 ## 本地明文缓存
 
 本地缓存（`CachePath`）是**明文**文件，包含 release ID、内容校验和和完整有效配置——含发布器解密后的密钥。它的安全性依赖宿主机边界：
 
-- 客户端保证：写入走同目录临时文件 + `rename` 原子替换并 `fsync`，直接父目录权限 `0700`、缓存文件权限 `0600`；读取时校验 schema 版本、release ID、SHA-256 校验和、载荷为单个 JSON 对象（根节点非对象拒绝）与文件/目录权限，任何一项不符（例如权限宽于 `0600`/`0700`）都拒绝加载（`ErrInvalidCache`）。
+- 客户端保证：写入走同目录临时文件 + `rename` 原子替换；在 Unix/Linux/macOS 上自动收紧直接父目录权限为 `0700`、缓存文件权限为 `0600` 并 `fsync` 目录，读取时以 `Lstat` 拒绝符号链接与非普通文件，校验 schema 版本、release ID、SHA-256 校验和、载荷为单个 JSON 对象（根节点非对象拒绝）与文件/目录权限，任何一项不符（例如权限宽于 `0600`/`0700` 或存在符号链接）都拒绝加载（`ErrInvalidCache`）。
+- 跨平台说明：Windows 使用 NTFS ACL 而非 POSIX 权限位且不支持目录 `FlushFileBuffers`，因此在 Windows 上仅保留符号链接/文件类型检查与内容校验和验证，跳过 POSIX `0600`/`0700` 权限位校验与目录 `fsync`。Windows 仅适用于本地开发与测试，生产服务应部署在 Linux 并配合宿主磁盘加密与目录隔离。
 - 部署方保证：缓存目录放在实例私有的持久卷（如 `/var/lib/<service>/config/`），宿主机或磁盘加密；不得使用 `/tmp`、NFS 等共享卷、容器镜像层或 Git 工作目录；备份按敏感数据处理。
 
 ## 网络与权限
@@ -258,10 +268,9 @@ err = client.Watch(func(event *baseConfig.ChangeEvent) {
 
 ## 日志与错误安全
 
-**配置值和密钥不得出现在日志或错误文本中。** 本客户端自身的错误只包含 release ID、键路径、校验和与错误类别；`ErrDecodeConfig` 特意不包装底层转换错误，因为其消息可能携带配置值。业务侧同样要遵守：
+**配置值和密钥不得出现在日志或错误文本中。** 本客户端自身的错误只包含 release ID（仅在校验合法后）、键路径、校验和与错误类别；`config.ErrTypeMismatch` 与 `ErrDecodeConfig` 均不包含配置明文值。业务侧同样要遵守：
 
-- `Watch` 回调收到的 `ChangeEvent` 携带 `OldValue` / `NewValue`，记录变更日志时只输出键名与变更类型；
-- 对配置做结构化日志时先脱敏（例如只记录键集合、release ID、校验和）。
+- `Watch` 回调收到的 `ChangeEvent` 仅携带 `Key` 与 `ChangeType`，重新读取配置做结构化日志时需自行脱敏（例如只记录键集合、release ID、校验和）。
 
 ## 错误变量
 
@@ -269,25 +278,26 @@ err = client.Watch(func(event *baseConfig.ChangeEvent) {
 |------|------|
 | `ErrNoValidSnapshot` | 远端与本地缓存都无法提供有效快照 |
 | `ErrConfigMissing` | 当前 active release 中不存在请求的 Service/Color/Namespace 配置键 |
-| `ErrClientClosed` | 客户端关闭后被继续使用 |
-| `ErrInvalidCache` | 本地缓存违反缓存协议（schema 版本、release ID、校验和、载荷结构非对象、权限） |
+| `ErrInvalidCache` | 本地缓存违反缓存协议（schema 版本、release ID、校验和、载荷结构非对象、符号链接、权限） |
 | `ErrDecodeConfig` | 反序列化到目标结构体失败（错误文本不含配置值） |
-| `config.ErrNotLoaded` | 未调用 `Load()` 就读取配置（共享接口哨兵） |
-| `config.ErrKeyNotFound` | 指定 key 不存在（共享接口哨兵） |
+| `config.ErrNotLoaded` | 未调用 `Load(ctx)` 就读取配置或注册 `Watch`（共享接口哨兵） |
+| `config.ErrKeyNotFound` | 指定 key 不存在或 `UnmarshalKey` 值为 `null`（共享接口哨兵） |
+| `config.ErrClientClosed` | 客户端关闭后继续调用 `Load(ctx)` 或 `Watch`（共享接口哨兵） |
+| `config.ErrTypeMismatch` | 强类型 `Get*` 无法将配置值转换为目标类型（共享接口哨兵，不含配置值） |
 
-`Close` 幂等：停止 watcher、后台重试和事件 worker，并关闭底层 etcd 连接；传入的 `context.Context` 限定等待收尾的时间，先到期时返回 `ctx.Err()`。
+`Close(ctx)` 幂等（`ctx == nil` 按 `context.Background()` 处理）：停止 watcher、后台重试和事件 worker，并在所有 worker 收尾后关闭底层 etcd 连接；若首次调用传入的 `ctx` 先到期返回 `ctx.Err()`，后续重试调用 `Close` 仍会等待剩余 worker 退出并完成收尾。
 
 ## 运行测试
 
 ```bash
-go test github.com/CXeon/tiles/config/etcd -v
+go test -race github.com/CXeon/tiles/config/configctl -v
 ```
 
 测试使用嵌入式 etcd，不需要外部集群。
 
 ## 相关链接
 
-- [configctl 发布器指南（源仓库布局与发布命令）](../../cmd/configctl/README.md)
+- [configctl 发布器（独立仓库，源仓库布局与发布命令）](https://github.com/CXeon/configctl)
 - [Config 接口定义](../config.go)
 - [Config 模块文档](../README.md)
 - [tiles 项目主页](../../README.md)
