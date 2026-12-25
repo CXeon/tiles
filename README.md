@@ -21,7 +21,7 @@ go get github.com/CXeon/tiles
 tiles/
 ├── cache/                # 缓存模块（接口 + Memory / Redis 实现）
 ├── config/               # 配置模块（接口 + Viper / Configctl 实现）
-├── context/              # 上下文模块（AppContext，微服务链路字段透传）
+├── context/              # 上下文模块（不可变 Meta，微服务链路字段透传）
 ├── db/
 │   └── gormdb/           # 数据库模块（基于 GORM，支持 MySQL / PostgreSQL / SQLite）
 ├── errors/               # 错误模块（结构化错误码，哨兵错误，错误链）
@@ -71,13 +71,13 @@ tiles/
 
 ### Context（上下文模块）
 
-位于 `context/` 目录，提供微服务链路中的标准化请求上下文，用于在服务内部和跨服务调用之间透传通用字段。
+位于 `context/` 目录，基于标准 `context.Context` 提供不可变微服务链路元数据存取与 HTTP 透传能力。
 
 **核心功能**：
-- 封装 `AppContext`，携带 `TraceID`、`Env`、`Cluster`、`UserID`、`Color` 等链路字段
-- 支持从 HTTP Header 自动提取字段（供网关/中间件使用）
-- 支持任意扩展字段（`Extra`），满足业务自定义需求
-- 兼容标准 `context.Context` 接口，可直接传入所有标准库及第三方函数
+- 提供不可变纯值类型 `Meta`，携带 `Env`、`Cluster`、`UserID`、`Color` 四个标准路由与身份字段
+- 以标准 `context.Context` 为唯一载体，天然穿透 `WithTimeout`、`WithCancel`、`WithValue` 及 OTel span 包装，多 goroutine 并发安全
+- 完整 HTTP 入站/出站闭环：`ExtractHTTPHeaders`、`InjectHTTPHeaders` 与 `NewTransport`（兼容 `rpc/http` 与 `otelhttp` 组合）
+- 零第三方依赖，对 `nil` 上下文与空 Header 安全不 panic
 
 [文档](context/README.md)
 
