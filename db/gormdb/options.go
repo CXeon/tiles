@@ -10,25 +10,38 @@ import (
 // Option 是数据库客户端的可选配置函数
 type Option func(*options)
 
-type options struct {
-	// 通用选项
-	charset   string
-	parseTime bool
-	loc       string
-
-	// 连接池选项
+type poolConfig struct {
 	maxIdleConns    int
 	maxOpenConns    int
 	connMaxLifetime time.Duration
 	connMaxIdleTime time.Duration
+}
 
-	// GORM 日志
-	gormLogger gormlogger.Interface
+type options struct {
+	// 连接池选项（记录是否由调用方显式设置，用于按驱动区分默认值）
+	maxIdleConns       int
+	hasMaxIdleConns    bool
+	maxOpenConns       int
+	hasMaxOpenConns    bool
+	connMaxLifetime    time.Duration
+	hasConnMaxLifetime bool
+	connMaxIdleTime    time.Duration
+	hasConnMaxIdleTime bool
 
-	// GORM 插件
-	gormPlugins []gormlib.Plugin
+	// 网络超时选项
+	connectTimeout time.Duration
+
+	// GORM 配置、日志与插件
+	gormConfigFns []func(*gormlib.Config)
+	gormLogger    gormlogger.Interface
+	gormPlugins   []gormlib.Plugin
 
 	// MySQL 专属选项
+	charset                        string
+	parseTime                      bool
+	loc                            string
+	mysqlReadTimeout               time.Duration
+	mysqlWriteTimeout              time.Duration
 	mysqlDefaultStringSize         uint
 	mysqlDisableDatetimePrecision  bool
 	mysqlDontSupportRenameIndex    bool
@@ -52,63 +65,101 @@ func defaultOptions() *options {
 		maxOpenConns:       100,
 		connMaxLifetime:    30 * time.Minute,
 		connMaxIdleTime:    10 * time.Minute,
+		connectTimeout:     5 * time.Second,
 	}
 }
 
-// --- 通用选项 ---
-
-// WithCharset 设置字符集，默认 utf8mb4
-func WithCharset(charset string) Option {
-	return func(o *options) {
-		o.charset = charset
+func resolvePoolConfig(driver string, o *options) poolConfig {
+	var cfg poolConfig
+	if driver == DriverSQLite {
+		cfg = poolConfig{
+			maxIdleConns:    1,
+			maxOpenConns:    1,
+			connMaxLifetime: 0,
+			connMaxIdleTime: 0,
+		}
+	} else {
+		cfg = poolConfig{
+			maxIdleConns:    10,
+			maxOpenConns:    100,
+			connMaxLifetime: 30 * time.Minute,
+			connMaxIdleTime: 10 * time.Minute,
+		}
 	}
-}
 
-// WithParseTime 设置是否解析时间类型，MySQL 默认 true
-func WithParseTime(parseTime bool) Option {
-	return func(o *options) {
-		o.parseTime = parseTime
+	if o.hasMaxIdleConns {
+		cfg.maxIdleConns = o.maxIdleConns
 	}
-}
-
-// WithLoc 设置时区，默认 Local
-func WithLoc(loc string) Option {
-	return func(o *options) {
-		o.loc = loc
+	if o.hasMaxOpenConns {
+		cfg.maxOpenConns = o.maxOpenConns
 	}
+	if o.hasConnMaxLifetime {
+		cfg.connMaxLifetime = o.connMaxLifetime
+	}
+	if o.hasConnMaxIdleTime {
+		cfg.connMaxIdleTime = o.connMaxIdleTime
+	}
+	return cfg
 }
 
 // --- 连接池选项 ---
 
-// WithMaxIdleConns 设置最大空闲连接数
+// WithMaxIdleConns 设置最大空闲连接数（MySQL/PostgreSQL 默认 10，SQLite 默认 1）
 func WithMaxIdleConns(n int) Option {
 	return func(o *options) {
 		o.maxIdleConns = n
+		o.hasMaxIdleConns = true
 	}
 }
 
-// WithMaxOpenConns 设置最大打开连接数
+// WithMaxOpenConns 设置最大打开连接数（MySQL/PostgreSQL 默认 100，SQLite 默认 1）
 func WithMaxOpenConns(n int) Option {
 	return func(o *options) {
 		o.maxOpenConns = n
+		o.hasMaxOpenConns = true
 	}
 }
 
-// WithConnMaxLifetime 设置连接最大复用时长
+// WithConnMaxLifetime 设置连接最大复用时长（MySQL/PostgreSQL 默认 30m，SQLite 默认 0）
 func WithConnMaxLifetime(d time.Duration) Option {
 	return func(o *options) {
 		o.connMaxLifetime = d
+		o.hasConnMaxLifetime = true
 	}
 }
 
-// WithConnMaxIdleTime 设置连接最大空闲时长
+// WithConnMaxIdleTime 设置连接最大空闲时长（MySQL/PostgreSQL 默认 10m，SQLite 默认 0）
 func WithConnMaxIdleTime(d time.Duration) Option {
 	return func(o *options) {
 		o.connMaxIdleTime = d
+		o.hasConnMaxIdleTime = true
 	}
 }
 
-// --- GORM 日志 ---
+// --- 网络超时 ---
+
+// WithConnectTimeout 设置建连超时时间，默认 5s。
+// 设为 0 表示不额外限制（使用底层驱动/系统默认行为）；小于 0 返回校验错误。
+// 适用于 MySQL（DSN Timeout）和 PostgreSQL（connect_timeout，按 libpq/pgx 规范向上取整至整秒）；SQLite 忽略。
+func WithConnectTimeout(d time.Duration) Option {
+	return func(o *options) {
+		o.connectTimeout = d
+	}
+}
+
+// --- GORM 配置、日志与插件 ---
+
+// WithGormConfig 通过回调自定义底层 *gorm.Config（如 SkipDefaultTransaction、
+// TranslateError、NamingStrategy、PrepareStmt 等）。
+// 可多次调用，按传入顺序依次执行；fn 为 nil 时忽略。
+// 若同时通过 WithGormLogger 传入非 nil Logger，WithGormLogger 优先生效。
+func WithGormConfig(fn func(*gormlib.Config)) Option {
+	return func(o *options) {
+		if fn != nil {
+			o.gormConfigFns = append(o.gormConfigFns, fn)
+		}
+	}
+}
 
 // WithGormLogger 注入自定义 GORM 日志实现
 func WithGormLogger(l gormlogger.Interface) Option {
@@ -118,7 +169,7 @@ func WithGormLogger(l gormlogger.Interface) Option {
 }
 
 // WithGormPlugins 在 Open 之后通过 db.Use 注册 GORM 插件（如 OTel tracing 插件）。
-// 任一插件注册失败，New 返回该错误。
+// 忽略 nil 插件；任一插件注册失败，New 关闭已建连接池并返回该错误。
 func WithGormPlugins(plugins ...gormlib.Plugin) Option {
 	return func(o *options) {
 		o.gormPlugins = append(o.gormPlugins, plugins...)
@@ -127,7 +178,42 @@ func WithGormPlugins(plugins ...gormlib.Plugin) Option {
 
 // --- MySQL 专属 ---
 
-// WithMysqlDefaultStringSize 设置 string 类型字段的默认长度，默认 256
+// WithCharset 设置 MySQL 字符集，默认 utf8mb4（仅对 MySQL 生效）
+func WithCharset(charset string) Option {
+	return func(o *options) {
+		o.charset = charset
+	}
+}
+
+// WithParseTime 设置是否解析时间类型，默认 true（仅对 MySQL 生效）
+func WithParseTime(parseTime bool) Option {
+	return func(o *options) {
+		o.parseTime = parseTime
+	}
+}
+
+// WithLoc 设置 MySQL 时区（如 "Local"、"UTC"、"Asia/Shanghai"），默认 Local（仅对 MySQL 生效）
+func WithLoc(loc string) Option {
+	return func(o *options) {
+		o.loc = loc
+	}
+}
+
+// WithMysqlReadTimeout 设置 MySQL 单次 I/O 读超时，默认 0（不限制）；小于 0 返回校验错误
+func WithMysqlReadTimeout(d time.Duration) Option {
+	return func(o *options) {
+		o.mysqlReadTimeout = d
+	}
+}
+
+// WithMysqlWriteTimeout 设置 MySQL 单次 I/O 写超时，默认 0（不限制）；小于 0 返回校验错误
+func WithMysqlWriteTimeout(d time.Duration) Option {
+	return func(o *options) {
+		o.mysqlWriteTimeout = d
+	}
+}
+
+// WithMysqlDefaultStringSize 设置 string 类型字段的默认长度，默认 0（由 GORM MySQL 方言按字段决定类型）
 func WithMysqlDefaultStringSize(size uint) Option {
 	return func(o *options) {
 		o.mysqlDefaultStringSize = size
@@ -171,7 +257,7 @@ func WithPostgresqlSSLMode(sslMode string) Option {
 	}
 }
 
-// WithPostgresqlTimeZone 设置时区，默认 Local
+// WithPostgresqlTimeZone 设置 PostgreSQL 时区，默认 Asia/Shanghai
 func WithPostgresqlTimeZone(tz string) Option {
 	return func(o *options) {
 		o.postgresqlTimeZone = tz
