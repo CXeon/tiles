@@ -1,6 +1,7 @@
 package gormdb
 
 import (
+	"math"
 	"regexp"
 	"strings"
 	"testing"
@@ -22,24 +23,36 @@ func TestValidateConfigAndOptions(t *testing.T) {
 		wantErr string
 	}{
 		{name: "valid mysql", cfg: validMySQL},
+		{name: "valid mysql fallback charset", cfg: validMySQL, opts: []Option{WithCharset("utf8mb4,utf8")}},
 		{name: "valid mysql empty username", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1", Port: 3306, Database: "app"}},
 		{name: "valid mysql maxOpen less than default maxIdle", cfg: validMySQL, opts: []Option{WithMaxOpenConns(5)}},
 		{name: "valid pg empty user and pass", cfg: validPG},
 		{name: "valid sqlite", cfg: validSQLite},
 		{name: "unsupported driver", cfg: Config{Driver: "oracle"}, wantErr: "unsupported driver"},
 		{name: "mysql empty host", cfg: Config{Driver: DriverMySQL, Port: 3306, Database: "app"}, wantErr: "host"},
+		{name: "mysql host with space", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1 ", Port: 3306, Database: "app"}, wantErr: "host"},
+		{name: "mysql host with unicode space", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1\u00a0", Port: 3306, Database: "app"}, wantErr: "host"},
+		{name: "mysql host with port", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1:3306", Port: 3306, Database: "app"}, wantErr: "host"},
 		{name: "mysql port zero", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1", Port: 0, Database: "app"}, wantErr: "port"},
 		{name: "mysql port overflow", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1", Port: 65536, Database: "app"}, wantErr: "port"},
 		{name: "mysql empty database", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1", Port: 3306}, wantErr: "database"},
+		{name: "mysql username NUL", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1", Port: 3306, Username: "a\x00b", Database: "app"}, wantErr: "nul"},
+		{name: "mysql database NUL", cfg: Config{Driver: DriverMySQL, Host: "127.0.0.1", Port: 3306, Database: "a\x00b"}, wantErr: "nul"},
 		{name: "mysql empty charset", cfg: validMySQL, opts: []Option{WithCharset("")}, wantErr: "charset"},
+		{name: "mysql trailing comma charset", cfg: validMySQL, opts: []Option{WithCharset("utf8mb4,")}, wantErr: "charset"},
+		{name: "mysql injection charset", cfg: validMySQL, opts: []Option{WithCharset("utf8mb4; SELECT 1")}, wantErr: "charset"},
 		{name: "mysql empty loc", cfg: validMySQL, opts: []Option{WithLoc("")}, wantErr: "loc"},
+		{name: "mysql invalid loc", cfg: validMySQL, opts: []Option{WithLoc("Invalid/Zone")}, wantErr: "loc"},
 		{name: "pg empty host", cfg: Config{Driver: DriverPostgreSQL, Port: 5432, Database: "app"}, wantErr: "host"},
 		{name: "pg host with space", cfg: Config{Driver: DriverPostgreSQL, Host: "127.0.0.1 evil=1", Port: 5432, Database: "app"}, wantErr: "host"},
+		{name: "pg host with unicode space", cfg: Config{Driver: DriverPostgreSQL, Host: "127.0.0.1\u3000evil=1", Port: 5432, Database: "app"}, wantErr: "host"},
 		{name: "pg host with quote", cfg: Config{Driver: DriverPostgreSQL, Host: "127.0.0.1'", Port: 5432, Database: "app"}, wantErr: "host"},
 		{name: "pg port negative", cfg: Config{Driver: DriverPostgreSQL, Host: "127.0.0.1", Port: -1, Database: "app"}, wantErr: "port"},
 		{name: "pg empty database", cfg: Config{Driver: DriverPostgreSQL, Host: "127.0.0.1", Port: 5432}, wantErr: "database"},
+		{name: "pg password NUL", cfg: Config{Driver: DriverPostgreSQL, Host: "127.0.0.1", Port: 5432, Password: "p\x00w", Database: "app"}, wantErr: "nul"},
 		{name: "pg empty sslmode", cfg: validPG, opts: []Option{WithPostgresqlSSLMode("")}, wantErr: "sslmode"},
 		{name: "pg sslmode with space", cfg: validPG, opts: []Option{WithPostgresqlSSLMode("disable host=evil")}, wantErr: "sslmode"},
+		{name: "pg sslmode with unicode space", cfg: validPG, opts: []Option{WithPostgresqlSSLMode("disable\u00a0host=evil")}, wantErr: "sslmode"},
 		{name: "pg empty timezone", cfg: validPG, opts: []Option{WithPostgresqlTimeZone("")}, wantErr: "timezone"},
 		{name: "pg invalid timezone", cfg: validPG, opts: []Option{WithPostgresqlTimeZone("Invalid/Zone")}, wantErr: "timezone"},
 		{name: "pg timezone with space", cfg: validPG, opts: []Option{WithPostgresqlTimeZone("UTC host=evil")}, wantErr: "timezone"},
@@ -268,7 +281,8 @@ func TestBuildPostgreSQLDSN_EmptyUserTimeoutRoundingAndNUL(t *testing.T) {
 		t.Fatalf("empty username should omit user=, got %q", dsn)
 	}
 
-	// connect_timeout ceiling rounding
+	// connect_timeout ceiling rounding (including near math.MaxInt64 without overflow)
+	maxSafePGTimeout := time.Duration(math.MaxInt64/int64(time.Second)) * time.Second
 	timeoutCases := []struct {
 		in   time.Duration
 		want time.Duration
@@ -276,6 +290,7 @@ func TestBuildPostgreSQLDSN_EmptyUserTimeoutRoundingAndNUL(t *testing.T) {
 		{in: 500 * time.Millisecond, want: 1 * time.Second},
 		{in: 1500 * time.Millisecond, want: 2 * time.Second},
 		{in: 5 * time.Second, want: 5 * time.Second},
+		{in: time.Duration(math.MaxInt64), want: maxSafePGTimeout},
 		{in: 0, want: 0},
 	}
 	for _, tc := range timeoutCases {
@@ -319,6 +334,8 @@ func TestIsSQLiteMemory(t *testing.T) {
 		{"file::memory:", true},
 		{"file::memory:?cache=shared", true},
 		{"file:testdb?mode=memory&cache=shared", true},
+		{"file:testdb?mode=memory#frag", true},
+		{"file:testdb?mode=memory&cache=shared#section", true},
 		{"file:app.db?mode=rwc", false},
 		{"app.db", false},
 		{"/tmp/memory.db", false},

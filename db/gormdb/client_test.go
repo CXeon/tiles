@@ -200,9 +200,17 @@ func TestNew_WithGormConfig_AndLoggerPrecedence(t *testing.T) {
 		_ = c.Close()
 	}
 
-	// Without WithGormLogger, Logger set inside WithGormConfig is retained
+	// Without WithGormLogger, Logger set inside WithGormConfig is retained;
+	// multiple WithGormConfig callbacks execute in registration order.
 	c, err := New(Config{Driver: DriverSQLite, Database: ":memory:"},
-		WithGormConfig(func(cfg *gormlib.Config) { cfg.Logger = customLogger }),
+		WithGormConfig(func(cfg *gormlib.Config) {
+			cfg.Logger = customLogger
+			cfg.NamingStrategy = schema.NamingStrategy{TablePrefix: "first_"}
+		}),
+		WithGormConfig(func(cfg *gormlib.Config) {
+			cfg.NamingStrategy = schema.NamingStrategy{TablePrefix: "second_"}
+			cfg.TranslateError = true
+		}),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -210,6 +218,12 @@ func TestNew_WithGormConfig_AndLoggerPrecedence(t *testing.T) {
 	defer c.Close()
 	if c.GetDB().Logger != customLogger {
 		t.Fatal("expected logger from WithGormConfig to be retained when WithGormLogger is absent")
+	}
+	if !c.GetDB().TranslateError {
+		t.Fatal("expected second WithGormConfig callback to enable TranslateError")
+	}
+	if got := c.GetDB().NamingStrategy.TableName("users"); got != "second_users" {
+		t.Fatalf("TableName = %q, want second_users (in-order override)", got)
 	}
 }
 

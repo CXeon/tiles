@@ -61,10 +61,6 @@ func defaultOptions() *options {
 		loc:                "Local",
 		postgresqlSSLMode:  "disable",
 		postgresqlTimeZone: "Asia/Shanghai",
-		maxIdleConns:       10,
-		maxOpenConns:       100,
-		connMaxLifetime:    30 * time.Minute,
-		connMaxIdleTime:    10 * time.Minute,
 		connectTimeout:     5 * time.Second,
 	}
 }

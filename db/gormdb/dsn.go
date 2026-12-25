@@ -2,20 +2,42 @@ package gormdb
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	gosqlmysql "github.com/go-sql-driver/mysql"
 )
 
 func hasForbiddenUnquotedChar(s string) bool {
 	for _, r := range s {
-		if r <= 0x20 || r == 0x7f || r == '\'' || r == '"' || r == '\\' {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f || r == '\'' || r == '"' || r == '\\' {
 			return true
 		}
 	}
 	return false
+}
+
+// isValidMySQLCharset 校验 MySQL charset 参数（支持逗号分隔的回退列表，如 "utf8mb4,utf8"）。
+// go-sql-driver/mysql 会将每段直接拼入 "SET NAMES <cs>"，仅允许 ASCII 字母、数字和下划线以防语法破坏或注入。
+func isValidMySQLCharset(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ",") {
+		if part == "" {
+			return false
+		}
+		for _, r := range part {
+			isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+			if !isAlphaNum {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func validateConfigAndOptions(cfg Config, o *options) error {
@@ -43,8 +65,8 @@ func validateConfigAndOptions(cfg Config, o *options) error {
 
 	switch cfg.Driver {
 	case DriverMySQL:
-		if cfg.Host == "" {
-			return fmt.Errorf("mysql host is required")
+		if cfg.Host == "" || hasForbiddenUnquotedChar(cfg.Host) || strings.Contains(cfg.Host, ":") {
+			return fmt.Errorf("invalid mysql host: %q", cfg.Host)
 		}
 		if cfg.Port <= 0 || cfg.Port > 65535 {
 			return fmt.Errorf("invalid mysql port: %d", cfg.Port)
@@ -52,11 +74,20 @@ func validateConfigAndOptions(cfg Config, o *options) error {
 		if cfg.Database == "" {
 			return fmt.Errorf("mysql database is required")
 		}
-		if o.charset == "" {
-			return fmt.Errorf("mysql charset cannot be empty")
+		if strings.ContainsRune(cfg.Username, 0) {
+			return fmt.Errorf("mysql username contains NUL byte")
+		}
+		if strings.ContainsRune(cfg.Database, 0) {
+			return fmt.Errorf("mysql database contains NUL byte")
+		}
+		if !isValidMySQLCharset(o.charset) {
+			return fmt.Errorf("invalid mysql charset: %q", o.charset)
 		}
 		if o.loc == "" {
 			return fmt.Errorf("mysql loc cannot be empty")
+		}
+		if _, err := time.LoadLocation(o.loc); err != nil {
+			return fmt.Errorf("invalid mysql loc %q: %w", o.loc, err)
 		}
 	case DriverPostgreSQL:
 		if cfg.Host == "" || hasForbiddenUnquotedChar(cfg.Host) {
@@ -67,6 +98,15 @@ func validateConfigAndOptions(cfg Config, o *options) error {
 		}
 		if cfg.Database == "" {
 			return fmt.Errorf("postgresql database is required")
+		}
+		if strings.ContainsRune(cfg.Username, 0) {
+			return fmt.Errorf("postgresql username contains NUL byte")
+		}
+		if strings.ContainsRune(cfg.Password, 0) {
+			return fmt.Errorf("postgresql password contains NUL byte")
+		}
+		if strings.ContainsRune(cfg.Database, 0) {
+			return fmt.Errorf("postgresql database contains NUL byte")
 		}
 		if o.postgresqlSSLMode == "" || hasForbiddenUnquotedChar(o.postgresqlSSLMode) {
 			return fmt.Errorf("invalid postgresql sslmode: %q", o.postgresqlSSLMode)
@@ -92,8 +132,8 @@ func validateConfigAndOptions(cfg Config, o *options) error {
 }
 
 func buildMySQLConfig(cfg Config, o *options) (*gosqlmysql.Config, error) {
-	if o.charset == "" {
-		return nil, fmt.Errorf("mysql charset cannot be empty")
+	if !isValidMySQLCharset(o.charset) {
+		return nil, fmt.Errorf("invalid mysql charset: %q", o.charset)
 	}
 	if o.loc == "" {
 		return nil, fmt.Errorf("mysql loc cannot be empty")
@@ -152,7 +192,11 @@ func buildPostgreSQLDSN(cfg Config, o *options) (string, error) {
 		fmt.Sprintf("sslmode=%s", o.postgresqlSSLMode),
 	)
 	if o.connectTimeout > 0 {
-		secs := int64((o.connectTimeout + time.Second - 1) / time.Second)
+		const maxPGTimeoutSecs = int64(math.MaxInt64 / time.Second)
+		secs := int64(o.connectTimeout / time.Second)
+		if o.connectTimeout%time.Second != 0 && secs < maxPGTimeoutSecs {
+			secs++
+		}
 		parts = append(parts, fmt.Sprintf("connect_timeout=%d", secs))
 	}
 	if cfg.Username != "" {
@@ -178,6 +222,7 @@ func isSQLiteMemory(dsn string) bool {
 	}
 	if strings.HasPrefix(dsn, "file:") {
 		if _, query, ok := strings.Cut(dsn, "?"); ok {
+			query, _, _ = strings.Cut(query, "#")
 			if q, err := url.ParseQuery(query); err == nil && q.Get("mode") == "memory" {
 				return true
 			}

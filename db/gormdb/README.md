@@ -89,7 +89,7 @@ type Config struct {
 | 选项函数 | MySQL / PostgreSQL 默认值 | SQLite 默认值 | 说明 |
 |---------|--------------------------|--------------|------|
 | `WithMaxOpenConns(n)` | `100` | `1` | 最大打开连接数（`0` 表示不限制） |
-| `WithMaxIdleConns(n)` | `10` | `1` | 最大空闲连接数 |
+| `WithMaxIdleConns(n)` | `10` | `1` | 最大空闲连接数（`0` 表示不保留空闲连接） |
 | `WithConnMaxLifetime(d)` | `30m` | `0` | 连接最大复用时长（`0` 表示不限） |
 | `WithConnMaxIdleTime(d)` | `10m` | `0` | 连接最大空闲时长（`0` 表示不限） |
 
