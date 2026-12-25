@@ -83,14 +83,13 @@ tiles/
 
 ### DB（数据库模块）
 
-位于 `db/gormdb/` 目录，基于 [GORM](https://gorm.io) 封装的数据库客户端，统一连接管理与连接池配置。
+位于 `db/gormdb/` 目录，基于 [GORM](https://gorm.io) 封装的数据库客户端，统一连接管理、按驱动区分连接池配置与插件扩展。
 
 **核心功能**：
-- 支持 MySQL、PostgreSQL、SQLite 三种数据库驱动
-- 开箱即用的连接池默认配置（最大 100 连接，30 分钟复用时长）
-- 通过 `Option` 函数式选项灵活覆盖连接池、字符集、SSL 等参数
-- 支持注入自定义 GORM Logger，与项目日志系统集成
-- `GetDB()` 返回底层 `*gorm.DB`，`Pool()` 返回 `*sql.DB`，覆盖所有使用场景
+- 支持 MySQL、PostgreSQL、SQLite 三种数据库驱动，安全处理特殊字符密码、空密码与 `Asia/Shanghai` 等时区配置
+- 按驱动区分开箱即用的连接池默认配置（MySQL/PostgreSQL 默认最大 100 连接、30 分钟复用；SQLite 默认单连接防内存库丢表与锁冲突），支持 `Config` 的 `mapstructure`/`yaml`/`json` 标签直连 `tiles/config`
+- 通过 `Option` 函数式选项覆盖连接池、建连/读写超时、`WithGormConfig` 底层配置回调、`WithGormLogger` 及 `WithGormPlugins`（如 OTel tracing）
+- 提供 `GetDB()`、`Pool()`、`Ping(ctx)` 健康检查与资源防泄漏的 `Close()`，全链路对 `nil` 友好
 
 [文档](db/gormdb/README.md)
 
