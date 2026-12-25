@@ -89,14 +89,12 @@ func (svc *UserService) GetUser(ctx context.Context, id string) (*User, error) {
 
 ### 4. 在出站 HTTP / RPC 调用中透传（出站）
 
-**方式一：通过 `NewTransport` 自动透传（推荐，与 `rpc/http` 和 `otelhttp` 无缝组合）**
+**方式一：通过 `NewTransport` 自动透传（推荐，配合 `rpc/http`）**
 
 ```go
 import (
 	"net/http"
 	"time"
-
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	tilecontext "github.com/CXeon/tiles/context"
 	rpchttp "github.com/CXeon/tiles/rpc/http"
@@ -104,7 +102,7 @@ import (
 
 httpClient := &http.Client{
 	Timeout:   5 * time.Second,
-	Transport: otelhttp.NewTransport(tilecontext.NewTransport(http.DefaultTransport)),
+	Transport: tilecontext.NewTransport(http.DefaultTransport),
 }
 
 client, err := rpchttp.New(rpchttp.Config{
@@ -116,7 +114,20 @@ client, err := rpchttp.New(rpchttp.Config{
 `NewTransport` 严格遵循 Go `http.RoundTripper` 契约：
 - 绝不原地修改入参 `*http.Request` 及其 `Header`；
 - 仅补写 `req.Header` 中尚未设置的非空字段，**绝不覆盖调用方通过 `rpchttp.WithHeader(...)` 显式指定的 Header**；
-- 转发 `CloseIdleConnections()` 到底层 `Transport`，与 `rpc/http.Client.Close()` 完美兼容。
+- 当底层 `base` 实现了 `CloseIdleConnections()`（如 `*http.Transport`）时，自动透传调用，兼容 `rpc/http.Client.Close()`。
+
+若需同时叠加 `otelhttp.NewTransport` 传播 `traceparent` / `baggage`，可将 `tilecontext.NewTransport` 包在 `otelhttp` 外层（便于 `otelhttp` 钩子感知已注入的 `X-*` Header）：
+
+```go
+base := http.DefaultTransport.(*http.Transport).Clone()
+httpClient := &http.Client{
+	Timeout:   5 * time.Second,
+	Transport: tilecontext.NewTransport(otelhttp.NewTransport(base)),
+}
+```
+
+> [!NOTE]
+> `otelhttp.Transport`（`v0.69.0`）本身未实现 `CloseIdleConnections()`，叠加后 `http.Client.CloseIdleConnections()` / `rpc/http.Client.Close()` 不会穿透到 `base`。如需在优雅退出时主动关闭空闲连接，请保留对 `base` 的引用并在停机钩子中调用 `base.CloseIdleConnections()`（或用一个实现 `CloseIdleConnections()` 的薄封装包住 `otelhttp.NewTransport(base)`）。
 
 **方式二：手动注入到指定 `http.Header`**
 
