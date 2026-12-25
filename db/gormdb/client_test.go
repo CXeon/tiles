@@ -72,7 +72,13 @@ func TestNew_WithGormPlugins_Registers(t *testing.T) {
 }
 
 func TestNew_SQLiteMemory_DefaultPoolAndConcurrency(t *testing.T) {
-	for _, dsn := range []string{":memory:", ":memory:?_pragma=foreign_keys(1)"} {
+	dsns := []string{
+		":memory:",
+		":memory:?_pragma=foreign_keys(1)",
+		"file::memory:",
+		"file:test_concurrency?mode=memory&cache=shared",
+	}
+	for _, dsn := range dsns {
 		t.Run(dsn, func(t *testing.T) {
 			c, err := New(Config{Driver: DriverSQLite, Database: dsn})
 			if err != nil {
